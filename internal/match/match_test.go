@@ -49,6 +49,33 @@ func TestCompare(t *testing.T) {
 	}
 }
 
+func TestMatchers(t *testing.T) {
+	act, _ := Decode([]byte(`{"id":"0b7e2a3c-9f4d-4c1e-8a2b-3d5e6f708192","n":3,"f":1.5,"ok":true,"at":"2026-12-09T10:00:00.123Z","email":"a@b.io","nul":null}`))
+	pass := map[string]any{
+		"id": "{{ uuid }}", "n": "{{int}}", "f": "{{ number }}", "ok": "{{ bool }}",
+		"at": "{{ datetime }}", "email": "{{ regex: ^[^@]+@[^@]+$ }}", "nul": "{{ any }}",
+	}
+	if d := Compare(mustNorm(t, pass), act, false); d != nil {
+		t.Errorf("expected pass, got %v", d)
+	}
+	fail := map[string]any{
+		"id": "{{ int }}", "f": "{{ int }}", "n": "{{ string }}", "ok": "{{ number }}",
+		"email": "{{ datetime }}", "at": "{{ regex: ^1999 }}", "nul": "{{ string }}", "missing": "{{ any }}",
+	}
+	if d := Compare(mustNorm(t, fail), act, false); len(d) != len(fail) {
+		t.Errorf("expected %d diffs, got %v", len(fail), d)
+	}
+	if err := ValidateMatchers(map[string]any{"a": []any{"{{ uuidd }}"}}); err == nil {
+		t.Error("unknown matcher should fail validation")
+	}
+	if err := ValidateMatchers("{{ regex: ([ }}"); err == nil {
+		t.Error("bad regex should fail validation")
+	}
+	if !StringMatches("{{ regex: ^application/json }}", "application/json; charset=utf-8") || StringMatches("x", "y") {
+		t.Error("StringMatches")
+	}
+}
+
 func TestPathDeleteAndGet(t *testing.T) {
 	doc := func() any {
 		d, _ := Decode([]byte(`{"meta":{"rid":"x","v":1},"items":[{"id":1,"ts":"a"},{"id":2,"ts":"b"}]}`))

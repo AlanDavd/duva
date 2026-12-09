@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
@@ -31,6 +32,7 @@ type Test struct {
 	HTTP     *HTTPRequest `yaml:"http"`
 	GRPC     *GRPCRequest `yaml:"grpc"`
 	Paginate *Paginate    `yaml:"paginate"`
+	Retries  *int         `yaml:"retries"` // overrides duva.yaml defaults.retries
 	Expect   Expect       `yaml:"expect"`
 }
 
@@ -61,6 +63,19 @@ type Expect struct {
 	Assertions `yaml:",inline"`
 	EachPage   *Assertions `yaml:"each_page"`
 	LastPage   *Assertions `yaml:"last_page"`
+	AllItems   *AllItems   `yaml:"all_items"`
+}
+
+// AllItems checks the items of every page combined (needs paginate).
+type AllItems struct {
+	Path      string `yaml:"path"`       // items array in each page, e.g. $.items
+	Count     *int   `yaml:"count"`      // exact total
+	CountFrom string `yaml:"count_from"` // total must equal this field of the first page
+	UniqueBy  string `yaml:"unique_by"`  // path inside an item; no duplicates across pages
+	SortedBy  string `yaml:"sorted_by"`  // path inside an item; items ordered across pages
+	Order     string `yaml:"order"`      // asc (default) | desc
+
+	Items, CountFromPath, Unique, Sorted match.Path `yaml:"-"`
 }
 
 type Assertions struct {
@@ -73,7 +88,9 @@ type Assertions struct {
 	Schema   string            `yaml:"schema"`
 	Ignore   []string          `yaml:"ignore"`
 	Strict   *bool             `yaml:"strict"`
-	MaxItems *struct {
+	// MaxLatency fails the test when the response takes longer.
+	MaxLatency time.Duration `yaml:"max_latency"`
+	MaxItems   *struct {
 		Path  string `yaml:"path"`
 		Count int    `yaml:"count"`
 	} `yaml:"max_items"`
@@ -88,10 +105,13 @@ type Assertions struct {
 
 func (a *Assertions) empty() bool {
 	return a.Status == 0 && a.Code == "" && a.Message == nil && len(a.Headers) == 0 &&
-		len(a.Metadata) == 0 && a.Body.Kind == 0 && a.Schema == "" && a.MaxItems == nil
+		len(a.Metadata) == 0 && a.Body.Kind == 0 && a.Schema == "" && a.MaxItems == nil && a.MaxLatency == 0
 }
 
-const DefaultMaxPages = 100
+const (
+	DefaultMaxPages = 100
+	MaxRetries      = 10
+)
 
 // Load parses and validates one contract file.
 func Load(path string) (*File, error) {
@@ -141,6 +161,9 @@ func (t *Test) validate(dir string) error {
 		}
 	}
 
+	if t.Retries != nil && (*t.Retries < 0 || *t.Retries > MaxRetries) {
+		return fmt.Errorf("retries must be between 0 and %d", MaxRetries)
+	}
 	if t.Paginate != nil {
 		p := t.Paginate
 		var err error
@@ -160,11 +183,16 @@ func (t *Test) validate(dir string) error {
 		if !t.Expect.Assertions.empty() || len(t.Expect.Ignore) > 0 {
 			return errors.New("with paginate, put assertions under expect.each_page / expect.last_page")
 		}
-		if t.Expect.EachPage == nil && t.Expect.LastPage == nil {
-			return errors.New("expect.each_page or expect.last_page is required with paginate")
+		if t.Expect.EachPage == nil && t.Expect.LastPage == nil && t.Expect.AllItems == nil {
+			return errors.New("expect.each_page, last_page or all_items is required with paginate")
 		}
-	} else if t.Expect.EachPage != nil || t.Expect.LastPage != nil {
-		return errors.New("each_page / last_page need a paginate block")
+		if ai := t.Expect.AllItems; ai != nil {
+			if err := ai.validate(); err != nil {
+				return err
+			}
+		}
+	} else if t.Expect.EachPage != nil || t.Expect.LastPage != nil || t.Expect.AllItems != nil {
+		return errors.New("each_page / last_page / all_items need a paginate block")
 	}
 
 	for _, a := range []*Assertions{&t.Expect.Assertions, t.Expect.EachPage, t.Expect.LastPage} {
@@ -195,6 +223,9 @@ func (a *Assertions) validate(dir string, grpc bool) error {
 		return errors.New("http tests use status/headers, not code/message/metadata")
 	}
 
+	if a.MaxLatency < 0 {
+		return errors.New("max_latency must be positive")
+	}
 	if a.Body.Kind != 0 {
 		var v any
 		if err := a.Body.Decode(&v); err != nil {
@@ -202,9 +233,20 @@ func (a *Assertions) validate(dir string, grpc bool) error {
 		}
 		n, err := match.Normalize(v)
 		if err != nil {
+			// An unquoted {{ uuid }} is a YAML map with a map key, which JSON can't hold.
+			return fmt.Errorf("expect.body: %w (matchers must be quoted: \"{{ uuid }}\")", err)
+		}
+		if err := match.ValidateMatchers(n); err != nil {
 			return fmt.Errorf("expect.body: %w", err)
 		}
 		a.HasBody, a.ExpectedBody = true, n
+	}
+	for _, hdrs := range []map[string]string{a.Headers, a.Metadata} {
+		for _, v := range hdrs {
+			if err := match.ValidateMatchers(v); err != nil {
+				return fmt.Errorf("headers: %w", err)
+			}
+		}
 	}
 	for _, s := range a.Ignore {
 		p, err := match.ParsePath(s)
@@ -231,6 +273,40 @@ func (a *Assertions) validate(dir string, grpc bool) error {
 		if a.MaxItemsPath, err = parsePlainPath(a.MaxItems.Path, "max_items.path"); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (ai *AllItems) validate() error {
+	var err error
+	if ai.Items, err = parsePlainPath(ai.Path, "all_items.path"); err != nil {
+		return err
+	}
+	if ai.Count == nil && ai.CountFrom == "" && ai.UniqueBy == "" && ai.SortedBy == "" {
+		return errors.New("all_items needs at least one of count, count_from, unique_by, sorted_by")
+	}
+	for _, f := range []struct {
+		src  string
+		dst  *match.Path
+		name string
+	}{
+		{ai.CountFrom, &ai.CountFromPath, "count_from"},
+		{ai.UniqueBy, &ai.Unique, "unique_by"},
+		{ai.SortedBy, &ai.Sorted, "sorted_by"},
+	} {
+		if f.src == "" {
+			continue
+		}
+		if *f.dst, err = parsePlainPath(f.src, "all_items."+f.name); err != nil {
+			return err
+		}
+	}
+	switch ai.Order {
+	case "":
+		ai.Order = "asc"
+	case "asc", "desc":
+	default:
+		return fmt.Errorf("all_items.order must be asc or desc, got %q", ai.Order)
 	}
 	return nil
 }

@@ -22,6 +22,7 @@ type TestResult struct {
 	Failures []string
 	Request  string // last request sent, shown on failure
 	Duration time.Duration
+	Attempts int // > 1 when retries were used
 }
 
 type FileResult struct {
@@ -134,12 +135,39 @@ func (r *Runner) runFile(ctx context.Context, f *contract.File) FileResult {
 		strict = *f.Strict
 	}
 	for _, t := range f.Tests {
+		retries := r.cfg.Defaults.Retries
+		if t.Retries != nil {
+			retries = *t.Retries
+		}
 		start := time.Now()
-		tr := r.runTest(ctx, t, strict)
+		var tr TestResult
+		for attempt := 1; ; attempt++ {
+			tr = r.runTest(ctx, t, strict)
+			tr.Attempts = attempt
+			if len(tr.Failures) == 0 || attempt > retries || !sleep(ctx, retryDelay*time.Duration(attempt)) {
+				break
+			}
+		}
 		tr.Name, tr.Duration = t.Name, time.Since(start)
 		res.Tests = append(res.Tests, tr)
 	}
 	return res
+}
+
+// retryDelay grows linearly per attempt.
+// shortcut: fixed linear backoff, add retry_delay to config if environments need tuning.
+var retryDelay = 500 * time.Millisecond
+
+// sleep waits d, returning false if ctx is cancelled first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (r *Runner) runTest(ctx context.Context, t *contract.Test, strict bool) TestResult {
@@ -158,7 +186,9 @@ func (r *Runner) runTest(ctx context.Context, t *contract.Test, strict bool) Tes
 		return TestResult{Failures: check(&t.Expect.Assertions, resp, strict), Request: describe()}
 	}
 
-	p := t.Paginate
+	p, all := t.Paginate, t.Expect.AllItems
+	var items []any
+	var firstBody any
 	for page := 1; ; page++ {
 		fail := func(msgs ...string) TestResult {
 			for i, m := range msgs {
@@ -173,6 +203,17 @@ func (r *Runner) runTest(ctx context.Context, t *contract.Test, strict bool) Tes
 		next, ok := p.From.Get(resp.Body)
 		last := !ok || next == nil || next == ""
 		var failures []string
+		if all != nil {
+			v, ok := all.Items.Get(resp.Body)
+			arr, isArr := v.([]any)
+			if !ok || !isArr {
+				failures = append(failures, fmt.Sprintf("%s  expected array (all_items), got %s", all.Path, match.Show(v)))
+			}
+			items = append(items, arr...)
+			if page == 1 {
+				firstBody = resp.Body
+			}
+		}
 		if t.Expect.EachPage != nil {
 			failures = check(t.Expect.EachPage, resp, strict)
 		}
@@ -183,6 +224,11 @@ func (r *Runner) runTest(ctx context.Context, t *contract.Test, strict bool) Tes
 			return fail(failures...)
 		}
 		if last {
+			if all != nil {
+				if f := checkAllItems(all, items, firstBody); len(f) > 0 {
+					return TestResult{Failures: f, Request: describe()}
+				}
+			}
 			return TestResult{}
 		}
 		if page == p.MaxPages {

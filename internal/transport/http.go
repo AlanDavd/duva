@@ -123,11 +123,12 @@ func (h *HTTP) Do(ctx context.Context, c *HTTPCall) (*Response, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading response: %w", err)
 	}
+	elapsed := time.Since(start) // includes the body: latency is the full response
 	return &Response{
 		Status:   resp.StatusCode,
 		Headers:  resp.Header,
 		Body:     parseBody(raw),
-		Duration: time.Since(start),
+		Duration: elapsed,
 	}, nil
 }
 

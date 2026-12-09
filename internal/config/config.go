@@ -26,7 +26,8 @@ type Config struct {
 		ProtoFiles []string      `yaml:"proto_files"`
 	} `yaml:"grpc"`
 	Defaults struct {
-		Strict bool `yaml:"strict"`
+		Strict  bool `yaml:"strict"`
+		Retries int  `yaml:"retries"` // extra attempts for a failing test
 	} `yaml:"defaults"`
 }
 
@@ -47,6 +48,9 @@ func Load(path string) (*Config, error) {
 	}
 	if c.GRPC.Timeout == 0 {
 		c.GRPC.Timeout = defaultTimeout
+	}
+	if c.Defaults.Retries < 0 || c.Defaults.Retries > 10 {
+		return nil, fmt.Errorf("%s: defaults.retries must be between 0 and 10", path)
 	}
 	dir := filepath.Dir(path)
 	for i, p := range c.GRPC.ProtoPaths {

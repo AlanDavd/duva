@@ -9,7 +9,9 @@ implementation and the new one. Any failure means the contract changed.
 
 - Single binary, no UI, no daemon. It exits `0` or `1`, so it drops into any CI.
 - HTTP and gRPC (unary). gRPC uses your `.proto` files directly, with no code generation.
-- Assert status codes, headers, gRPC metadata, response bodies (subset or strict), JSON Schema and pagination.
+- Assert status codes, headers, gRPC metadata, response bodies (subset or strict), JSON Schema,
+  type/pattern matchers, latency budgets and pagination, including checks across all pages.
+- Retries for flaky environments and a JSON report for CI tooling.
 - Secrets come from environment variables and are masked in the output.
 
 ## Install
@@ -45,6 +47,7 @@ duva run [flags] [paths...]    run contracts (default: ./contracts)
   --config path        config file (default duva.yaml)
   --tags a,b           only run tests tagged with any of these
   --concurrency N      number of files run in parallel (default: number of CPUs)
+  --report json:PATH   also write a JSON report (json:- = stdout; terminal output moves to stderr)
 ```
 
 `paths` can be files, directories (searched recursively for `.yaml`/`.yml`) or globs.
@@ -72,6 +75,7 @@ grpc:
 
 defaults:
   strict: false                  # subset matching unless a file or test says otherwise
+  retries: 0                     # extra attempts for failing tests (a test can override with retries: N)
 ```
 
 You only need the sections your tests use. `${VAR}` is replaced from the environment in
@@ -175,9 +179,52 @@ Duva follows the next-page token and checks every page:
         max_items: { path: $.items, count: 10 }
       last_page:
         body: { next_cursor: null }
+      all_items:                   # all pages combined
+        path: $.items
+        count_from: $.total        # or count: 42
+        unique_by: $.id            # no duplicates across pages
+        sorted_by: $.id            # ordered across pages (order: asc | desc)
 ```
 
 Pagination stops when the token is missing, `null` or `""`.
+
+### Matchers
+
+When a value changes on every call, assert its shape instead. Matchers are strings, so
+**quote them**:
+
+```yaml
+    expect:
+      headers:
+        Content-Type: "{{ regex: ^application/json }}"
+      body:
+        id: "{{ uuid }}"
+        created_at: "{{ datetime }}"
+        count: "{{ int }}"
+```
+
+| Matcher | Passes when the value is |
+|---------|--------------------------|
+| `{{ any }}` | present, any value |
+| `{{ string }}`, `{{ bool }}`, `{{ number }}` | of that type |
+| `{{ int }}` | a whole number |
+| `{{ uuid }}` | a UUID |
+| `{{ datetime }}` | an RFC 3339 timestamp |
+| `{{ regex: ... }}` | a string matching the regex (add `^…$` to anchor it) |
+
+### Latency budgets and retries
+
+```yaml
+  - name: search stays fast
+    retries: 2                     # re-run up to 2 more times if it fails
+    http: { method: GET, path: /v1/search, query: { q: ada } }
+    expect:
+      status: 200
+      max_latency: 300ms           # full response, body included
+```
+
+A test that passes only after a retry is reported as `(flaky: passed on attempt 2)`.
+Retries re-send the request, so be careful with non-idempotent calls like `POST`.
 
 ### Assertion reference
 
@@ -193,6 +240,8 @@ Pagination stops when the token is missing, `null` or `""`.
 | `ignore` | both | JSONPaths removed before comparing: `$.a.b`, `$.items[0]`, `$.items[*].ts` |
 | `schema` | both | JSON Schema (draft 2020-12) the whole body must satisfy |
 | `max_items` | both | `{path, count}`: the array at `path` has at most `count` items |
+| `max_latency` | both | fail if the response takes longer, e.g. `300ms` |
+| `all_items` | both | with `paginate`: `count`, `count_from`, `unique_by`, `sorted_by` across all pages |
 
 ### Matching rules
 
@@ -219,11 +268,17 @@ change is intentional and your consumers have agreed to it.
 ### CI (GitHub Actions)
 
 ```yaml
-- run: ./duva run --tags smoke
+- run: ./duva run --tags smoke --report json:duva-report.json
   env:
     API_URL: ${{ secrets.STAGING_URL }}
     API_TOKEN: ${{ secrets.STAGING_TOKEN }}
 ```
+
+## Example
+
+[`example/`](example/) has a users service written in Go plus its migration to Python,
+with a contract suite that passes against both. Break the Python version and watch Duva
+catch it.
 
 ## Docs
 

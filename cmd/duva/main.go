@@ -37,6 +37,7 @@ Run flags:
   --config path        config file (default duva.yaml)
   --tags a,b           only tests tagged with any of these
   --concurrency N      files run in parallel (default NumCPU)
+  --report json:PATH   also write a JSON report (PATH "-" = stdout; terminal output moves to stderr)
 
 Exit codes: 0 pass, 1 test failures, 2 config/contract error`
 
@@ -72,8 +73,17 @@ func run(args []string) (int, error) {
 	cfgPath := fl.String("config", "duva.yaml", "config file")
 	tags := fl.String("tags", "", "comma-separated tags")
 	concurrency := fl.Int("concurrency", runtime.NumCPU(), "files run in parallel")
+	reportFlag := fl.String("report", "", "json:PATH")
 	if err := fl.Parse(args); err != nil {
 		return exitConfig, err
+	}
+	var jsonPath string
+	if *reportFlag != "" {
+		format, path, _ := strings.Cut(*reportFlag, ":")
+		if format != "json" || path == "" {
+			return exitConfig, fmt.Errorf("--report %q: expected json:PATH", *reportFlag)
+		}
+		jsonPath = path
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -120,9 +130,24 @@ func run(args []string) (int, error) {
 	defer r.Close()
 
 	start := time.Now()
-	out := &report.Terminal{W: os.Stdout, Color: useColor()}
-	r.Run(ctx, files, *concurrency, out.File)
-	out.Summary(time.Since(start))
+	termOut := os.Stdout
+	if jsonPath == "-" {
+		termOut = os.Stderr // keep stdout clean for the JSON document
+	}
+	out := &report.Terminal{W: termOut, Color: useColor(termOut)}
+	jsonOut := &report.JSON{}
+	r.Run(ctx, files, *concurrency, func(f runner.FileResult) {
+		f = report.Mask(f)
+		out.File(f)
+		jsonOut.File(f)
+	})
+	elapsed := time.Since(start)
+	out.Summary(elapsed)
+	if jsonPath != "" {
+		if err := jsonOut.Write(jsonPath, elapsed); err != nil {
+			return exitConfig, fmt.Errorf("writing report: %w", err)
+		}
+	}
 	if out.Failed > 0 {
 		return exitFail, nil
 	}
@@ -168,11 +193,11 @@ func findContracts(args []string) ([]string, error) {
 	return out, nil
 }
 
-func useColor() bool {
+func useColor(f *os.File) bool {
 	if os.Getenv("NO_COLOR") != "" {
 		return false
 	}
-	st, err := os.Stdout.Stat()
+	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 

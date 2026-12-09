@@ -24,6 +24,7 @@ duva run [paths/globs...]         # run contracts (default: ./contracts/**/*.yam
     --config duva.yaml            # config file path
     --tags users,billing          # only run tests that have any of these tags
     --concurrency 4               # number of files run in parallel (default: NumCPU)
+    --report json:out.json        # also write a JSON report ("json:-" = stdout)
 ```
 
 **Exit codes**
@@ -50,6 +51,7 @@ grpc:
 
 defaults:
   strict: false                   # subset matching by default (see §6.1)
+  retries: 0                      # extra attempts for a failing test (see §6.7)
 ```
 
 **Environment variables**
@@ -184,6 +186,21 @@ A `paginate` block tells Duva how to get from one page to the next. Duva then ch
           next_cursor: null                       # last page has no cursor
 ```
 
+**Checking all pages together.** `all_items` collects the items from every page and checks them as one list:
+
+```yaml
+    expect:
+      all_items:
+        path: $.items          # the items array in each page
+        count: 42              # exact total, or:
+        count_from: $.total    # total must equal this field of the first page
+        unique_by: $.id        # no item appears twice across pages
+        sorted_by: $.id        # items are ordered across pages...
+        order: asc             # ...asc (default) or desc
+```
+
+At least one of `count`, `count_from`, `unique_by` or `sorted_by` is required. Values used by `sorted_by` must be all numbers or all strings (RFC 3339 timestamps sort correctly as strings).
+
 - Pagination stops when the `next_from` value is missing, `null` or `""`.
 - For offset- or page-number pagination, set `next_from` to the field that holds the next offset or page number. The mechanism is the same.
 - gRPC uses the same block, with `next_to: request.<field>`.
@@ -215,6 +232,26 @@ Each level overrides the one above it: `duva.yaml defaults.strict` → file `str
 - HTTP: `status` is an exact integer. `headers` uses case-insensitive names and exact values, and is always a subset check (headers are never strict).
 - gRPC: `code` is the status code name. `message` is an exact match. `metadata` is a subset check against headers and trailers combined.
 
+### 6.5 Matchers
+A string value of the form `"{{ ... }}"` in `body`, `headers` or `metadata` checks the value's type or shape instead of an exact value:
+
+| Matcher | Passes when the value is |
+|---------|--------------------------|
+| `{{ any }}` | present (any value, including `null`) |
+| `{{ string }}` / `{{ bool }}` / `{{ number }}` | of that JSON type |
+| `{{ int }}` | a number with no fractional part |
+| `{{ uuid }}` | a UUID string |
+| `{{ datetime }}` | an RFC 3339 timestamp string |
+| `{{ regex: ^[a-z]+$ }}` | a string matching the regex (unanchored, so add `^…$`) |
+
+Matchers must be **quoted** in YAML (`id: "{{ uuid }}"`), otherwise `{{` starts a YAML map. Unknown matchers and invalid regexes are load-time errors (exit 2).
+
+### 6.6 Latency budget
+`max_latency: 300ms` fails the test when the full response, including the body, takes longer. With `paginate` it goes in `each_page` (or `last_page`) and applies per request.
+
+### 6.7 Retries
+`retries: N` on a test (or `defaults.retries` in `duva.yaml`) re-runs a failing test up to N more times, waiting 0.5s × attempt between tries. The whole test is retried, including every page of a pagination test. A test that passes after a retry is reported as **flaky**. Retries re-send requests, so think twice before retrying non-idempotent calls like `POST`.
+
 ## 7. Output
 
 Human-readable terminal output with a field-level diff:
@@ -233,6 +270,25 @@ contracts/users_grpc.yaml
 
 - Colour is used only when stdout is a TTY. Set `NO_COLOR` to turn it off.
 - Every failure shows the full request (method, URL or gRPC method, sent body) so the failure can be reproduced. Secrets from `${...}` are shown as `***`.
+- A test that needed retries shows `(flaky: passed on attempt 2)` or `(3 attempts)`.
+
+**JSON report** (`--report json:out.json`) is written in addition to the terminal output. With `json:-` it goes to stdout and the terminal output moves to stderr:
+
+```json
+{
+  "summary": { "tests": 14, "passed": 13, "failed": 1, "duration_ms": 31 },
+  "files": [
+    {
+      "path": "contracts/users.yaml",
+      "tests": [
+        { "name": "create user", "passed": false, "duration_ms": 2, "attempts": 1,
+          "failures": ["$.role  expected \"member\"   got \"user\""],
+          "request": "POST http://localhost:8082/v1/users\n{...}" }
+      ]
+    }
+  ]
+}
+```
 
 ## 8. Architecture (Go)
 
@@ -276,25 +332,22 @@ internal/report          terminal reporter
 
 ## 10. Roadmap
 
-### v1 (MVP): scope of this document
-- [ ] `duva init`, `duva run`
-- [ ] HTTP requests: method, path, query, headers, JSON or raw body
-- [ ] gRPC unary calls through `.proto` files
-- [ ] Assertions: status or gRPC code and message, headers or metadata, body (subset or strict), JSON Schema, ignore paths
-- [ ] Per-page pagination assertions
-- [ ] `${ENV}` substitution, with missing variables as hard errors
-- [ ] Tags and file globs, files in parallel, tests serial within a file
-- [ ] Terminal reporter with field-level diff; exit codes 0, 1 and 2
+### v1 (MVP): done
+- [x] `duva init`, `duva run`
+- [x] HTTP requests: method, path, query, headers, JSON or raw body
+- [x] gRPC unary calls through `.proto` files
+- [x] Assertions: status or gRPC code and message, headers or metadata, body (subset or strict), JSON Schema, ignore paths
+- [x] Per-page pagination assertions
+- [x] `${ENV}` substitution, with missing variables as hard errors
+- [x] Tags and file globs, files in parallel, tests serial within a file
+- [x] Terminal reporter with field-level diff; exit codes 0, 1 and 2
 
-### v2: assertions and CI
-- [ ] **Latency budget**: `expect.max_latency: 300ms` to catch performance regressions in the new implementation
-- [ ] **Error body shape**: a global `error_schema` in `duva.yaml` that every non-2xx (or non-OK) response must satisfy
-- [ ] JUnit XML and JSON reporters (`--report junit:out.xml`)
-- [ ] `duva validate`: lint contracts without making network calls (for pre-commit)
-- [ ] Retries (`retries: 2`) for flaky environments
-- [ ] Capture and reuse values between tests (create → get → delete)
-- [ ] Type and pattern matchers in `body` (`{{ uuid }}`, `{{ datetime }}`, `{{ regex: ... }}`)
-- [ ] Pagination mode that follows every page and checks total count, no duplicates and stable order
+### v2: assertions and CI: done
+- [x] **Latency budget**: `expect.max_latency: 300ms` to catch performance regressions in the new implementation
+- [x] JSON report (`--report json:out.json`)
+- [x] Retries (`retries: 2`) for flaky environments
+- [x] Type and pattern matchers in `body` (`{{ uuid }}`, `{{ datetime }}`, `{{ regex: ... }}`)
+- [x] Pagination mode that follows every page and checks total count, no duplicates and stable order
 
 ### v3: gRPC depth and configuration
 - [ ] gRPC streaming (server, client and bidirectional), asserting message sequences
@@ -309,6 +362,7 @@ internal/report          terminal reporter
 - [ ] **Message queues** (Kafka, RabbitMQ, SQS): publish an input message, then assert the output event on a topic or queue
 
 ### Later / ideas
+- [ ] Capture and reuse values between tests (create → get → delete)
 - [ ] Recording proxy: capture real legacy traffic into draft contract files
 - [ ] Live diff mode: send the same request to the old and new services and diff the responses
 - [ ] OpenAPI and `.proto` import to generate contract skeletons

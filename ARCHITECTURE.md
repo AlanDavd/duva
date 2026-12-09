@@ -1,6 +1,6 @@
 # Duva Architecture
 
-This document explains how Duva v1 is built and why. For *what* Duva does and the
+This document explains how Duva (v1 + v2) is built and why. For *what* Duva does and the
 contract file format, see [DUVA.md](DUVA.md).
 
 ## 1. The big picture
@@ -223,17 +223,76 @@ Every value substituted from `${ENV}` in a **contract file** is replaced with
 debugging. Values shorter than 4 characters are not masked, since masking `1`
 would mangle all output.
 
+### 3.12 Matchers (v2)
+
+An expected **string** of the form `"{{ ... }}"` is a matcher (`match/matcher.go`).
+`match.Compare` checks it when it reaches a string, so matchers work at any depth,
+inside arrays, and in headers and metadata (`match.StringMatches`).
+
+- `match.ValidateMatchers` walks every expected body and header at **load time**, so
+  `{{ uuidd }}` or a bad regex is exit 2, not a confusing failure later.
+- An *unquoted* `{{ uuid }}` is a YAML flow map with a map key, which can't become JSON.
+  The load error says so and tells the user to quote it.
+- Matchers are parsed again on each compare. Regex compilation is microseconds, far
+  below a network round trip, so there's no cache.
+- Matching a literal string that looks like `{{ x }}` isn't supported (no escape yet).
+
+### 3.13 Latency budgets (v2)
+
+`Response.Duration` covers request start to **last body byte**, because a slow body
+is a slow response. `check()` compares it to `max_latency`. With pagination the budget
+lives in `each_page`/`last_page` and applies per request.
+
+### 3.14 Retries (v2)
+
+`runFile` wraps `runTest` in a retry loop. Retrying the whole test is correct because
+`prepare` builds a fresh copy of the request each time, so a retried pagination test
+starts again from page 1.
+
+- Effective retries: `duva.yaml defaults.retries` → test `retries` (0–10).
+- Backoff is linear (0.5s × attempt) and is cancelled by Ctrl-C.
+- `TestResult.Attempts` is set, and reporters flag tests that passed after more than one attempt as flaky.
+
+### 3.15 Cross-page checks: `all_items` (v2)
+
+The pagination loop appends each page's items (`all_items.path`) to one list and keeps
+the first page's body. After the last page, `checkAllItems` runs:
+
+| Check | How |
+|-------|-----|
+| `count` / `count_from` | `len(items)` vs a constant, or vs an integer field of the first page |
+| `unique_by` | map keyed by the JSON encoding of the value, so `1` and `"1"` stay distinct |
+| `sorted_by` + `order` | adjacent pairs compared as numbers (`big.Rat`) or strings; equal neighbours are fine; stops at the first violation |
+
+These checks only run when every page passed `each_page`, so a broken page is reported
+as a page failure first.
+
+### 3.16 Reporting pipeline (v2)
+
+```
+FileResult ──► report.Mask ──► report.Terminal (stdout, or stderr with json:-)
+                         └──► report.JSON     (collected, written once at the end)
+```
+
+Masking moved out of the terminal reporter into `report.Mask`, so **every** reporter
+gets the same redacted results and a new format can't leak secrets by forgetting to
+mask. `Mask` returns a copy and leaves its input unchanged. Adding JUnit later is one more `File`
+sink plus a `--report junit:PATH` case.
+
 ## 4. Testing
 
 | Test | What it covers |
 |------|----------------|
 | `internal/match/match_test.go` | subset vs strict, exact big-int comparison, type mismatches, array order/length, JSONPath get/delete |
 | `internal/runner/runner_test.go` `TestEndToEnd` | real `httptest` server and a real gRPC server (dynamic messages from `testdata/users.proto`), with contracts loaded from YAML. Covers headers, schema, strict + ignore, POST bodies, redirects, HTTP and gRPC pagination, `max_pages`, gRPC metadata and status codes. Tests named `FAIL …` must fail. |
+| `internal/match/match_test.go` `TestMatchers` | every matcher passing and failing, load-time validation, header matching |
+| `internal/report/report_test.go` | masking without changing the input, JSON report structure |
+| `TestEndToEnd` (v2 cases) | matchers, latency in and over budget, retries recovering a flaky endpoint vs. running out, `all_items` passing and catching duplicates, disorder and a wrong total |
 | `internal/runner/runner_test.go` `TestContractValidation` | every exit-2 path: unknown keys, both protocols, empty expect, bad code names, `each_page` without `paginate`, unset env, wrong-protocol assertions, wildcard in `next_from`, unknown/streaming gRPC methods |
 
 Run with `go test -race ./...`.
 
-## 5. Known limits (v1) and where they'd change
+## 5. Known limits and where they'd change
 
 | Limit | Upgrade path |
 |-------|--------------|
@@ -243,6 +302,9 @@ Run with `go test -race ./...`.
 | One shared gRPC connection | per-file connections if multiplexing becomes a bottleneck |
 | Secrets < 4 chars are not masked | — |
 | Pagination stops at the first failing page | report all pages if users ask |
+| Retry backoff is fixed (0.5s × attempt) | add `retry_delay` to config if environments need tuning |
+| No escape for a literal `{{ x }}` string in `body` | add `\{{` escaping when someone needs it |
+| `all_items` holds every item in memory | fine for contract-sized lists; stream counts if suites page through millions |
 
 For features planned after v1 (latency budgets, error schema, JUnit/JSON reports,
 streaming, more protocols), see the roadmap in [DUVA.md](DUVA.md#10-roadmap).

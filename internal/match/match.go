@@ -93,7 +93,15 @@ func compare(path string, exp, act any, strict bool, diffs *[]Diff) {
 		if !ok || !numEqual(e, a) {
 			add("expected " + Show(exp) + "   got " + Show(act))
 		}
-	default: // string, bool, nil
+	case string:
+		if m, _ := parseMatcher(e); m != nil {
+			if !m(act) {
+				add("expected " + e + "   got " + Show(act))
+			}
+		} else if exp != act {
+			add("expected " + Show(exp) + "   got " + Show(act))
+		}
+	default: // bool, nil
 		if exp != act {
 			add("expected " + Show(exp) + "   got " + Show(act))
 		}

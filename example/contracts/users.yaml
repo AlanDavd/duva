@@ -4,9 +4,11 @@ tags: [users]
 tests:
   - name: health check
     tags: [smoke]
+    retries: 2                # tolerate a server that is still starting
     http: { method: GET, path: /health }
     expect:
       status: 200
+      max_latency: 200ms
       body: { status: ok }
 
   - name: get user by id (exact shape)
@@ -82,6 +84,11 @@ tests:
         max_items: { path: $.items, count: 2 }
       last_page:
         body: { next_cursor: null }
+      all_items:
+        path: $.items
+        count_from: $.total   # every user is returned exactly once
+        unique_by: $.id
+        sorted_by: $.id       # stable id order across pages
 
   - name: cursor past the end is an empty last page
     http: { method: GET, path: /v1/users, query: { cursor: "1000" } }
@@ -107,11 +114,12 @@ tests:
       strict: true
       schema: ./schemas/user.json
       body:
+        id: "{{ int }}"
         name: Margaret Hamilton
         email: margaret@example.com
         role: member          # default role
         active: true
-      ignore: [$.id, $.created_at]
+        created_at: "{{ datetime }}"
 
   - name: create user without email
     http:
