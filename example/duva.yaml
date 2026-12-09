@@ -1,0 +1,6 @@
+http:
+  base_url: ${API_URL}    # http://localhost:8081 (serv1, Go) or http://localhost:8082 (serv2, Python)
+  timeout: 5s
+
+defaults:
+  strict: false

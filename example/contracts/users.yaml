@@ -1,0 +1,135 @@
+# Contract for the users service. Must pass against serv1 (Go) AND serv2 (Python).
+tags: [users]
+
+tests:
+  - name: health check
+    tags: [smoke]
+    http: { method: GET, path: /health }
+    expect:
+      status: 200
+      body: { status: ok }
+
+  - name: get user by id (exact shape)
+    tags: [smoke]
+    http: { method: GET, path: /v1/users/1 }
+    expect:
+      status: 200
+      strict: true
+      headers:
+        Content-Type: application/json
+        X-API-Version: "1"
+      body:
+        id: 1
+        name: Ada Lovelace
+        email: ada@example.com
+        role: admin
+        active: true
+        created_at: "2024-01-10T09:00:00Z"
+
+  - name: inactive user matches schema
+    http: { method: GET, path: /v1/users/3 }
+    expect:
+      status: 200
+      schema: ./schemas/user.json
+      body: { id: 3, active: false }
+
+  - name: unknown user returns 404 error shape
+    http: { method: GET, path: /v1/users/999 }
+    expect:
+      status: 404
+      strict: true
+      body:
+        error: { code: NOT_FOUND, message: user not found }
+
+  - name: non-integer id is rejected
+    http: { method: GET, path: /v1/users/abc }
+    expect:
+      status: 400
+      body:
+        error: { code: INVALID_ARGUMENT, message: id must be an integer }
+
+  - name: unknown route is a plain-text 404
+    http: { method: GET, path: /v2/users }
+    expect:
+      status: 404
+      headers: { Content-Type: text/plain; charset=utf-8 }
+      body: "404 page not found\n"
+
+  - name: wrong method returns 405 with Allow
+    http: { method: DELETE, path: /v1/users }
+    expect:
+      status: 405
+      headers: { Allow: "GET, HEAD, POST" }
+
+  - name: first page
+    http: { method: GET, path: /v1/users, query: { page_size: "2" } }
+    expect:
+      status: 200
+      body:
+        items: [{ id: 1, name: Ada Lovelace }, { id: 2, name: Grace Hopper }]
+        next_cursor: "2"
+
+  - name: paginate through all users
+    http: { method: GET, path: /v1/users, query: { page_size: "2" } }
+    paginate:
+      next_from: $.next_cursor
+      next_to: query.cursor
+      max_pages: 20
+    expect:
+      each_page:
+        status: 200
+        schema: ./schemas/user_page.json
+        max_items: { path: $.items, count: 2 }
+      last_page:
+        body: { next_cursor: null }
+
+  - name: cursor past the end is an empty last page
+    http: { method: GET, path: /v1/users, query: { cursor: "1000" } }
+    expect:
+      status: 200
+      body: { items: [], next_cursor: null }
+
+  - name: page_size out of range
+    http: { method: GET, path: /v1/users, query: { page_size: "51" } }
+    expect:
+      status: 400
+      strict: true
+      body:
+        error: { code: INVALID_ARGUMENT, message: page_size must be between 1 and 50 }
+
+  - name: create user
+    http:
+      method: POST
+      path: /v1/users
+      body: { name: Margaret Hamilton, email: margaret@example.com }
+    expect:
+      status: 201
+      strict: true
+      schema: ./schemas/user.json
+      body:
+        name: Margaret Hamilton
+        email: margaret@example.com
+        role: member          # default role
+        active: true
+      ignore: [$.id, $.created_at]
+
+  - name: create user without email
+    http:
+      method: POST
+      path: /v1/users
+      body: { name: Nobody }
+    expect:
+      status: 400
+      body:
+        error: { code: INVALID_ARGUMENT, message: name and email are required }
+
+  - name: create user with a non-object body
+    http:
+      method: POST
+      path: /v1/users
+      raw_body: "[1, 2, 3]"
+      headers: { Content-Type: application/json }
+    expect:
+      status: 400
+      body:
+        error: { code: INVALID_ARGUMENT, message: body must be a JSON object }
