@@ -61,10 +61,10 @@ class UserService(services.UserServiceServicer):
             yield protos.User(**u)
 
 
-def serve(port, users, lock, atoi):
+def serve(host, port, users, lock, atoi):
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
     services.add_UserServiceServicer_to_server(UserService(users, lock, atoi), server)
-    server.add_insecure_port(f"[::]:{port}")
+    server.add_insecure_port(f"{host}:{port}")
     server.start()
     print(f"serv2 (Python) gRPC listening on :{port}")
     return server

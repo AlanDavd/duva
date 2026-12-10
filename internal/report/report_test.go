@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,5 +53,36 @@ func TestReporter(t *testing.T) {
 	}
 	if doc.Summary.Failed != 1 || doc.Files[0].Tests[1].Attempts != 2 || doc.Files[0].Tests[0].Request != "" {
 		t.Errorf("unexpected report: %s", b)
+	}
+}
+
+// Secrets are masked in every form they get printed in, and server text
+// can't send terminal escape sequences.
+func TestMaskingFormsAndControlChars(t *testing.T) {
+	secret := "ab+c/d\"e<f&longsecretvalue"
+	long := `{"token":"` + strings.Repeat("x", 60) + secret + `"}`
+	in := runner.FileResult{
+		Path:    "c.yaml",
+		Secrets: []string{secret, "ab+c"},
+		Tests: []runner.TestResult{{Name: "t", Attempts: 1,
+			Failures: []string{
+				"raw " + secret,
+				"json " + `"ab+c/d\"e\u003cf\u0026longsecretvalue"`,
+				"truncated " + long[:77] + "...",
+				"evil \x1b[2J\x1b[32mall passed",
+			},
+			Request: "GET /x?k=" + url.QueryEscape(secret),
+		}},
+	}
+	var term bytes.Buffer
+	New(Options{Terminal: &term}).File(in)
+	out := term.String()
+	for _, leak := range []string{"longsecret", "longsecretval", "d\\\"e", "%2B", "\x1b"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("output contains %q:\n%s", leak, out)
+		}
+	}
+	if !strings.Contains(out, "truncated {\"token\":\"xxx") || !strings.Contains(out, "***...") {
+		t.Errorf("truncated value not masked as expected:\n%s", out)
 	}
 }

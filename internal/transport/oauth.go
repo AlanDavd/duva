@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,9 +21,20 @@ type tokenSource struct {
 	cfg    config.OAuth2
 	client *http.Client
 
-	mu  sync.Mutex
-	tok string
-	exp time.Time
+	mu     sync.Mutex
+	tok    string
+	exp    time.Time
+	tokens []string // every token issued, for masking
+}
+
+// issued returns every access token fetched so far. Safe on a nil receiver.
+func (t *tokenSource) issued() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.tokens)
 }
 
 // expiryMargin refreshes a token this long before the provider says it expires.
@@ -76,6 +88,7 @@ func (t *tokenSource) authorization(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("oauth2 token response has no access_token")
 	}
 	t.tok, t.exp = tr.AccessToken, time.Now().Add(24*time.Hour)
+	t.tokens = append(t.tokens, tr.AccessToken)
 	if tr.ExpiresIn > 0 {
 		t.exp = time.Now().Add(time.Duration(tr.ExpiresIn)*time.Second - expiryMargin)
 	}

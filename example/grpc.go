@@ -31,7 +31,9 @@ import (
 //go:embed proto/users/v1/users.proto
 var usersProto string
 
-func getUserRPC(ctx context.Context, in struct{ ID int `json:"id"` }) (any, error) {
+func getUserRPC(ctx context.Context, in struct {
+	ID int `json:"id"`
+}) (any, error) {
 	grpc.SetHeader(ctx, metadata.Pairs("x-api-version", "1"))
 	if in.ID <= 0 {
 		return nil, status.Error(codes.InvalidArgument, "id must be positive")
@@ -79,7 +81,9 @@ func listUsersRPC(ctx context.Context, in struct {
 	return map[string]any{"users": page, "next_page_token": next, "total": len(users)}, nil
 }
 
-func streamUsersRPC(in struct{ Role string `json:"role"` }, send func(any) error) error {
+func streamUsersRPC(in struct {
+	Role string `json:"role"`
+}, send func(any) error) error {
 	switch in.Role {
 	case "", "admin", "member", "viewer":
 	default:

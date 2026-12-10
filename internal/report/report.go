@@ -7,8 +7,11 @@
 package report
 
 import (
+	"encoding/json"
 	"io"
+	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,30 +82,65 @@ func (r *reporter) Finish(elapsed time.Duration) (Summary, error) {
 	return r.summary, nil
 }
 
-// mask returns a copy of f with every value substituted from ${ENV} in that
-// file replaced by ***. The input is not modified.
+// mask returns a copy of f with every secret replaced by ***. The input is
+// not modified. A secret is masked however it was printed: raw, URL-encoded
+// (query strings), JSON-escaped (bodies), or cut off by a truncated value.
 func mask(f runner.FileResult) runner.FileResult {
-	var pairs []string
-	for _, s := range f.Secrets {
-		// shortcut: values under 4 chars aren't masked (masking "1" would mangle all output).
-		if len(s) >= 4 {
-			pairs = append(pairs, s, "***")
-		}
-	}
+	forms := secretForms(f.Secrets)
 	out := f
 	out.Secrets = nil
-	if len(pairs) == 0 {
+	if len(forms) == 0 {
 		return out
 	}
+	pairs := make([]string, 0, 2*len(forms))
+	for _, s := range forms {
+		pairs = append(pairs, s, "***")
+	}
 	r := strings.NewReplacer(pairs...)
+	hide := func(s string) string {
+		// match.Show truncates long values with "...": hide a secret's prefix
+		// there first, before a shorter secret inside it is replaced.
+		if strings.Contains(s, "...") {
+			for _, f := range forms {
+				for k := len(f) - 1; k >= minSecret; k-- {
+					s = strings.ReplaceAll(s, f[:k]+"...", "***...")
+				}
+			}
+		}
+		return r.Replace(s)
+	}
 	out.Tests = make([]runner.TestResult, len(f.Tests))
 	for i, tr := range f.Tests {
-		tr.Request = r.Replace(tr.Request)
+		tr.Request = hide(tr.Request)
 		tr.Failures = make([]string, len(f.Tests[i].Failures))
 		for j, msg := range f.Tests[i].Failures {
-			tr.Failures[j] = r.Replace(msg)
+			tr.Failures[j] = hide(msg)
 		}
 		out.Tests[i] = tr
 	}
 	return out
+}
+
+// minSecret: shorter values aren't masked (masking "1" would mangle all output).
+const minSecret = 4
+
+// secretForms returns every printed form of the secrets, longest first, so a
+// secret that contains another is replaced whole.
+func secretForms(secrets []string) []string {
+	seen := map[string]bool{}
+	var forms []string
+	for _, s := range secrets {
+		if len(s) < minSecret {
+			continue
+		}
+		j, _ := json.Marshal(s)
+		for _, f := range []string{s, url.QueryEscape(s), url.PathEscape(s), string(j[1 : len(j)-1])} {
+			if !seen[f] {
+				seen[f] = true
+				forms = append(forms, f)
+			}
+		}
+	}
+	sort.Slice(forms, func(a, b int) bool { return len(forms[a]) > len(forms[b]) })
+	return forms
 }

@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -103,6 +104,7 @@ func (r *runner) runFile(ctx context.Context, f *contract.File) FileResult {
 		tr.Name, tr.Duration = t.Name, time.Since(start)
 		res.Tests = append(res.Tests, tr)
 	}
+	res.Secrets = append(slices.Clip(res.Secrets), r.client.Secrets()...) // e.g. an OAuth2 token echoed in a body
 	return res
 }
 

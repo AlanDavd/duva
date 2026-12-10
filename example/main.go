@@ -133,9 +133,12 @@ func main() {
 	mux.HandleFunc("GET /v1/users/{id}", getUser)
 	mux.HandleFunc("POST /v1/users", createUser)
 
-	go serveGRPC(":" + cmp.Or(os.Getenv("GRPC_PORT"), "9091"))
+	// Loopback only by default: this is a demo, not something to expose.
+	// HOST=0.0.0.0 to listen on every interface (e.g. inside a container).
+	host := cmp.Or(os.Getenv("HOST"), "127.0.0.1")
+	go serveGRPC(host + ":" + cmp.Or(os.Getenv("GRPC_PORT"), "9091"))
 
-	addr := ":" + cmp.Or(os.Getenv("PORT"), "8081")
+	addr := host + ":" + cmp.Or(os.Getenv("PORT"), "8081")
 	log.Println("serv1 (Go) HTTP listening on", addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
 }

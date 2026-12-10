@@ -62,6 +62,9 @@ type Client interface {
 	// Call prepares a request for sending. The Call owns a private copy, so
 	// SetCursor never changes req.
 	Call(req Request) (Call, error)
+	// Secrets returns credentials obtained while running (OAuth2 access
+	// tokens), so reports can mask them if a server echoes one back.
+	Secrets() []string
 	Close() error
 }
 
@@ -70,7 +73,8 @@ type Call interface {
 	Send(ctx context.Context) (*Response, error)
 	// SetCursor puts a pagination token at the request's CursorTo.
 	SetCursor(token any)
-	// String describes the request for failure output.
+	// String describes the request for failure output. Credential headers
+	// (Authorization, Cookie, API keys) are redacted.
 	String() string
 }
 
@@ -79,6 +83,7 @@ type Call interface {
 func NewClient(cfg *config.Config) Client {
 	auth := newTokenSource(cfg) // shared: one token for both protocols
 	return &client{
+		auth: auth,
 		http: lazy{init: func() (protocol, error) { return newHTTP(cfg, auth) }},
 		grpc: lazy{init: func() (protocol, error) { return newGRPC(cfg, auth) }},
 	}
@@ -92,6 +97,7 @@ type protocol interface {
 }
 
 type client struct {
+	auth       *tokenSource
 	http, grpc lazy
 }
 
@@ -136,6 +142,8 @@ func (c *client) Call(req Request) (Call, error) {
 	return p.call(req), nil
 }
 
+func (c *client) Secrets() []string { return c.auth.issued() }
+
 func (c *client) Close() error {
 	var errs []error
 	for _, l := range []*lazy{&c.http, &c.grpc} {
@@ -177,6 +185,25 @@ func cursorTarget(to string, kinds ...string) (kind, name string, err error) {
 }
 
 func quote(s string) string { return `"` + s + `"` }
+
+// sensitive lists header and metadata names whose values are credentials.
+var sensitive = map[string]bool{
+	"authorization": true, "proxy-authorization": true, "cookie": true,
+	"x-api-key": true, "api-key": true, "apikey": true, "x-auth-token": true,
+	"x-access-token": true, "x-csrf-token": true,
+}
+
+// redact hides a credential header's value for output, keeping the auth
+// scheme ("Bearer ***") so the dump still shows what kind of auth was sent.
+func redact(name, value string) string {
+	if !sensitive[strings.ToLower(name)] || value == "" {
+		return value
+	}
+	if scheme, _, ok := strings.Cut(value, " "); ok {
+		return scheme + " ***"
+	}
+	return "***"
+}
 
 // setPath sets a dotted path in a JSON object, creating objects as needed,
 // and returns the (possibly new) root.

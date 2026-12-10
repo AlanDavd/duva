@@ -114,7 +114,14 @@ sets (`protoc --include_imports --descriptor_set_out=users.pb` or `buf build -o 
 `Authorization: Bearer …` on every HTTP request and gRPC call, and refreshes it before it
 expires. A test that sets its own `Authorization` header (or `authorization` metadata) is sent
 without the token, so you can still assert the 401 / `UNAUTHENTICATED` contract.
-`${VARS}` used in headers, metadata or OAuth2 credentials are masked (`***`) in output.
+`${VARS}` used in headers, metadata or OAuth2 credentials are masked (`***`) in output, and
+`token_url` must be `https` (plain `http` only for localhost).
+
+**What's masked.** Every `${VAR}` from a contract file, the credential `${VARS}` from `duva.yaml`
+and OAuth2 tokens are masked wherever they appear: raw, URL-encoded, JSON-escaped, or cut off
+in a truncated diff. Request dumps also redact credential headers (`Authorization`, `Cookie`,
+`X-API-Key`, …) even if you wrote the value literally. Values under 4 characters aren't
+masked.
 
 ## Writing contracts
 

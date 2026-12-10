@@ -265,8 +265,22 @@ Every value substituted from `${ENV}` in a **contract file** is replaced with
 `grpc.metadata` or `auth.oauth2` are masked (`Config.Secrets`, passed as
 `report.Options.Secrets`). URLs and addresses stay readable because you need
 them for debugging. Values shorter than 4 characters are not masked, since
-masking `1` would mangle all output. The OAuth2 token is added when the request
-is sent, so it never appears in the request dump.
+masking `1` would mangle all output.
+
+Masking is layered, because a secret can reach the output in several ways:
+
+| Where a secret can leak | Defence |
+|-------------------------|---------|
+| Credential headers in request dumps, even literal ones not from `${ENV}` | `Call.String()` redacts `Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`, `Api-Key`, `X-Auth-Token`, `X-Access-Token`, `X-CSRF-Token` (case-insensitive), keeping the scheme: `Bearer ***` |
+| A secret printed URL-encoded (query string) or JSON-escaped (body) | `report` masks every form: raw, `QueryEscape`, `PathEscape`, JSON-escaped |
+| A diff value truncated at 80 chars, cutting a secret in half | prefixes of a secret just before `...` are masked too |
+| One secret containing another | forms are replaced longest first |
+| The OAuth2 access token echoed back by the server | `Client.Secrets()` returns every token issued; the runner adds them to each `FileResult` |
+| Escape sequences in text from the server (error bodies, messages) spoofing the terminal | the terminal sink replaces control characters (except newline and tab) with `U+FFFD` |
+
+The OAuth2 token is added when the request is sent, so it never appears in
+the request dump in the first place. `auth.oauth2.token_url` must be `https`
+(plain `http` only for loopback hosts) because the client secret is sent to it.
 
 ### 3.17 gRPC streaming (v3)
 
@@ -401,7 +415,8 @@ Run with `go test -race ./...`.
 | Secrets < 4 chars are not masked | — |
 | Pagination stops at the first failing page | report all pages if users ask |
 | Streams aren't interleaved: all requests are sent, then all responses read | add a conversation mode if bidi contracts need it |
-| A server stream that never ends runs until `grpc.timeout` | add a `max_messages` stop if long-lived watch streams need testing |
+| A server stream that never ends runs until `grpc.timeout`; more than 10,000 messages is an error (memory bound) | add a `max_messages` stop if long-lived watch streams need testing |
+| Contract files can reference any environment variable and send it to the target | contracts are code: review them like code, and give CI jobs only the secrets they need |
 | Reflection uses `grpc.reflection.v1` only | fall back to `v1alpha` for old servers |
 | OAuth2 sends client credentials with HTTP Basic only | add `client_secret_post` if a provider rejects Basic |
 | Retry backoff is fixed (0.5s × attempt) | add `retry_delay` to config if environments need tuning |

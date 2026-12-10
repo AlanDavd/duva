@@ -172,13 +172,16 @@ class _Request:
 
 
 if __name__ == "__main__":
+    # Loopback only by default: this is a demo, not something to expose.
+    # HOST=0.0.0.0 to listen on every interface (e.g. inside a container).
+    host = os.environ.get("HOST", "127.0.0.1")
     try:
         import grpc_server
     except ImportError as e:  # grpcio not installed: HTTP only
         print(f"serv2: gRPC disabled ({e}); pip install -r requirements.txt to enable it")
     else:
         # Keep the reference: a gRPC server that is garbage-collected stops serving.
-        grpc_srv = grpc_server.serve(int(os.environ.get("GRPC_PORT", "9092")), users, lock, atoi)
+        grpc_srv = grpc_server.serve(host, int(os.environ.get("GRPC_PORT", "9092")), users, lock, atoi)
     port = int(os.environ.get("PORT", "8082"))
     print(f"serv2 (Python) HTTP listening on :{port}")
-    ThreadingHTTPServer(("", port), Handler).serve_forever()
+    ThreadingHTTPServer((host, port), Handler).serve_forever()

@@ -27,6 +27,9 @@ import (
 	"duva/internal/config"
 )
 
+// maxStreamMessages bounds how much of a server stream is kept in memory.
+const maxStreamMessages = 10_000
+
 type grpcProto struct {
 	address  string
 	conn     *grpc.ClientConn
@@ -168,7 +171,7 @@ func (c *grpcCall) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "grpc %s %s", c.p.address, c.req.Method)
 	for _, k := range slices.Sorted(maps.Keys(c.req.Metadata)) {
-		fmt.Fprintf(&b, "\n%s: %s", k, c.req.Metadata[k])
+		fmt.Fprintf(&b, "\n%s: %s", k, redact(k, c.req.Metadata[k]))
 	}
 	msg, _ := json.Marshal(c.req.Message)
 	fmt.Fprintf(&b, "\n%s", msg)
@@ -269,6 +272,9 @@ func (c *grpcCall) exchange(stream grpc.ClientStream, msgs []*dynamicpb.Message,
 		b, err := protojson.MarshalOptions{Resolver: c.p.types, EmitUnpopulated: true}.Marshal(resp)
 		if err != nil {
 			return err
+		}
+		if len(*received) == maxStreamMessages {
+			return fmt.Errorf("stream sent more than %d messages; duva stops reading there", maxStreamMessages)
 		}
 		*received = append(*received, parseBody(b))
 		if !c.md.IsStreamingServer() {

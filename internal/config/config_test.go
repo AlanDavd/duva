@@ -23,7 +23,7 @@ environments:
   prod:
     http: {base_url: "${DUVA_TEST_PROD_URL}"}
     auth:
-      oauth2: {token_url: x, client_id: y, client_secret: "${DUVA_TEST_SECRET}"}
+      oauth2: {token_url: "https://idp.example.com/token", client_id: y, client_secret: "${DUVA_TEST_SECRET}"}
 `), 0o644)
 
 	// Unset vars in environments that aren't chosen don't matter.
@@ -50,5 +50,24 @@ environments:
 	}
 	if _, err := Load(p, "qa"); err == nil || !strings.Contains(err.Error(), "staging") {
 		t.Errorf("unknown env: %v", err)
+	}
+}
+
+// The client secret is sent to token_url, so it must be https (or loopback).
+func TestTokenURLMustBeSecure(t *testing.T) {
+	for url, ok := range map[string]bool{
+		"https://idp.example.com/token": true,
+		"http://localhost:8080/token":   true,
+		"http://127.0.0.1:8080/token":   true,
+		"http://[::1]/token":            true,
+		"http://idp.example.com/token":  false,
+		"ftp://idp.example.com/token":   false,
+		"idp.example.com/token":         false,
+	} {
+		p := filepath.Join(t.TempDir(), "duva.yaml")
+		os.WriteFile(p, []byte("auth: {oauth2: {token_url: '"+url+"', client_id: a, client_secret: b}}"), 0o644)
+		if _, err := Load(p, ""); (err == nil) != ok {
+			t.Errorf("%s: err = %v", url, err)
+		}
 	}
 }

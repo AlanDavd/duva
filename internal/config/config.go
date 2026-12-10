@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -129,10 +131,32 @@ func (c *Config) validate() error {
 	if c.GRPC.Reflection && len(c.GRPC.ProtoFiles)+len(c.GRPC.DescriptorSets) > 0 {
 		return errors.New("grpc.reflection can't be combined with proto_files or descriptor_sets")
 	}
-	if o := c.Auth.OAuth2; o != nil && (o.TokenURL == "" || o.ClientID == "" || o.ClientSecret == "") {
-		return errors.New("auth.oauth2 needs token_url, client_id and client_secret")
+	if o := c.Auth.OAuth2; o != nil {
+		if o.TokenURL == "" || o.ClientID == "" || o.ClientSecret == "" {
+			return errors.New("auth.oauth2 needs token_url, client_id and client_secret")
+		}
+		if err := secureURL(o.TokenURL); err != nil {
+			return fmt.Errorf("auth.oauth2.token_url: %w", err)
+		}
 	}
 	return nil
+}
+
+// secureURL requires https, except for loopback hosts (local token servers
+// and tests), because the client secret is sent in the request.
+func secureURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%q is not an absolute URL", raw)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); u.Scheme == "http" && (host == "localhost" || ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	return errors.New("must use https (the client secret is sent to it); http is allowed only for localhost")
 }
 
 // selectEnv removes the top-level "environments" key and, if env is set,

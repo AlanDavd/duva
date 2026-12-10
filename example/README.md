@@ -37,7 +37,8 @@ python3 server.py &                    # migrated (Python): HTTP :8082, gRPC :90
 ../duva run --env python               # prove the migration keeps it
 ```
 
-Both runs should report `25 passed`. Without `grpcio`, the Python server serves HTTP only;
+Both servers listen on `127.0.0.1` only; set `HOST=0.0.0.0` to expose them (for example in a
+container). Both runs should report `25 passed`. Without `grpcio`, the Python server serves HTTP only;
 run `../duva run --env python --tags http` to check just that part.
 
 `--env` picks the addresses from the `environments` block in [`duva.yaml`](duva.yaml). Without

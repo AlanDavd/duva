@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,9 @@ func TestAuthAndDefaultHeaders(t *testing.T) {
 	if n := fetches.Load(); n != 1 {
 		t.Errorf("token fetched %d times, want 1", n)
 	}
+	if s := client.Secrets(); len(s) != 1 || s[0] != "tok" {
+		t.Errorf("Secrets() = %q, want the token for masking", s)
+	}
 	r := send(map[string]string{"authorization": "Bearer mine", "x-tenant": "other"})
 	if r.Headers.Get("Got-Auth") != "Bearer mine" || r.Headers.Get("Got-Tenant") != "other" {
 		t.Errorf("test headers should win: %v", r.Headers)
@@ -74,5 +78,22 @@ func TestAuthAndDefaultHeaders(t *testing.T) {
 	call, _ := bad.Call(Request{HTTP: &HTTPRequest{Method: "GET", Path: "/whoami"}})
 	if _, err := call.Send(context.Background()); err == nil {
 		t.Error("expected a token error")
+	}
+}
+
+// Request dumps never show credential header values, whatever the case.
+func TestStringRedactsCredentials(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.HTTP.BaseURL = "http://x"
+	client := NewClient(cfg)
+	call, err := client.Call(Request{HTTP: &HTTPRequest{Method: "GET", Path: "/", Headers: map[string]string{
+		"authorization": "Bearer abc123", "Cookie": "session=abc123", "X-API-Key": "abc123", "X-Trace": "keep-me",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := call.String()
+	if strings.Contains(s, "abc123") || !strings.Contains(s, "authorization: Bearer ***") || !strings.Contains(s, "X-Trace: keep-me") {
+		t.Errorf("dump:\n%s", s)
 	}
 }

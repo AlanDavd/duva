@@ -93,7 +93,7 @@ func (c *httpCall) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s", c.req.Method, u)
 	for _, k := range slices.Sorted(maps.Keys(c.req.Headers)) {
-		fmt.Fprintf(&b, "\n%s: %s", k, c.req.Headers[k])
+		fmt.Fprintf(&b, "\n%s: %s", k, redact(k, c.req.Headers[k]))
 	}
 	switch {
 	case c.req.HasBody:

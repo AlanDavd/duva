@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode"
 
 	"duva/internal/runner"
 )
@@ -22,7 +23,7 @@ func (t *terminal) paint(code, s string) string {
 }
 
 func (t *terminal) file(f runner.FileResult) {
-	fmt.Fprintln(t.w, t.paint("1", f.Path))
+	fmt.Fprintln(t.w, t.paint("1", printable(f.Path)))
 	for _, tr := range f.Tests {
 		took := tr.Duration.Round(time.Millisecond).String()
 		if tr.Duration < time.Millisecond {
@@ -41,11 +42,11 @@ func (t *terminal) file(f runner.FileResult) {
 		}
 		fmt.Fprintf(t.w, "  %s %s  %s\n", t.paint("31", "✗"), tr.Name, meta)
 		for _, f := range tr.Failures {
-			fmt.Fprintln(t.w, indent(f, "      "))
+			fmt.Fprintln(t.w, indent(printable(f), "      "))
 		}
 		if tr.Request != "" {
 			fmt.Fprintln(t.w, t.paint("2", "      request:"))
-			fmt.Fprintln(t.w, t.paint("2", indent(tr.Request, "        ")))
+			fmt.Fprintln(t.w, t.paint("2", indent(printable(tr.Request), "        ")))
 		}
 	}
 }
@@ -59,6 +60,17 @@ func (t *terminal) finish(s Summary, elapsed time.Duration) error {
 		s.Tests, t.paint("32", fmt.Sprintf("%d passed", s.Passed)), failed,
 		elapsed.Round(10*time.Millisecond))
 	return err
+}
+
+// printable escapes control characters (except newline and tab) so text from
+// the server, such as an error body, can't send terminal escape sequences.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
+			return r
+		}
+		return '\uFFFD'
+	}, s)
 }
 
 func indent(s, prefix string) string {

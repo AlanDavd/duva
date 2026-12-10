@@ -94,7 +94,9 @@ environments:                     # duva run --env staging
 - `http.headers` and `grpc.metadata` are added to every request. If a test sets the same key (case-insensitive), the test's value wins.
 - With `auth.oauth2`, Duva fetches one client-credentials token (HTTP Basic client auth), shares it across both protocols and all files, and refreshes it 30s before `expires_in`. A test that sets its own `Authorization` header or `authorization` metadata is sent without the token, which is how you test unauthenticated or wrong-token behaviour.
 - If the token request fails, the test fails with the provider's status and response.
-- `${ENV}` values used in headers, metadata or OAuth2 credentials are masked in output. URLs and addresses stay readable.
+- `token_url` must be `https` (plain `http` is accepted only for `localhost`/loopback), because the client secret is sent to it.
+- `${ENV}` values used in headers, metadata or OAuth2 credentials are masked in output, as are OAuth2 access tokens. URLs and addresses stay readable.
+- Request dumps always redact credential headers (`Authorization`, `Cookie`, `X-API-Key` and similar), even when the value is written literally in a contract.
 
 ## 5. Contract files
 
