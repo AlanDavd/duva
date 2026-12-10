@@ -41,6 +41,16 @@ func TestLoadRejectsBadContracts(t *testing.T) {
 		"latency":    "tests: [{name: x, http: {method: GET, path: /}, expect: {max_latency: fast}}]",
 		"wildcardpg": "tests: [{name: x, http: {method: GET, path: /}, paginate: {next_from: '$.a[*]', next_to: query.c}, expect: {each_page: {status: 200}}}]",
 		"noschema":   "tests: [{name: x, http: {method: GET, path: /}, expect: {schema: ./missing.json}}]",
+		"gqlnoquery": "tests: [{name: x, graphql: {variables: {a: 1}}, expect: {status: 200}}]",
+		"gqlboth":    "tests: [{name: x, graphql: {query: '{a}', query_file: q.graphql}, expect: {status: 200}}]",
+		"gqlvars":    "tests: [{name: x, graphql: {query: '{a}', variables: [1]}, expect: {status: 200}}]",
+		"gqlfile":    "tests: [{name: x, graphql: {query_file: ./missing.graphql}, expect: {status: 200}}]",
+		"gqlcode":    "tests: [{name: x, graphql: {query: '{a}'}, expect: {code: OK}}]",
+		"datahttp":   "tests: [{name: x, http: {method: GET, path: /}, expect: {data: {a: 1}}}]",
+		"wsnopath":   "tests: [{name: x, websocket: {send: [a]}, expect: {status: 101}}]",
+		"wssend":     "tests: [{name: x, websocket: {path: /ws, send: {a: 1}}, expect: {status: 101}}]",
+		"wspage":     "tests: [{name: x, websocket: {path: /ws}, paginate: {next_from: $.n, next_to: body.c}, expect: {each_page: {status: 101}}}]",
+		"twoproto":   "tests: [{name: x, http: {method: GET, path: /}, websocket: {path: /ws}, expect: {status: 200}}]",
 	} {
 		if _, err := load(t, body, Defaults{}); err == nil {
 			t.Errorf("%s: expected an error", name)

@@ -8,7 +8,7 @@ requests and expected responses as YAML files, then run the same suite against t
 implementation and the new one. Any failure means the contract changed.
 
 - Single binary, no UI, no daemon. It exits `0` or `1`, so it drops into any CI.
-- HTTP and gRPC, including server, client and bidi streams. gRPC uses your `.proto` files,
+- HTTP, GraphQL, WebSockets and gRPC (including server, client and bidi streams). gRPC uses your `.proto` files,
   descriptor sets or server reflection, with no code generation.
 - Assert status codes, headers, gRPC metadata, response bodies (subset or strict), JSON Schema,
   type/pattern matchers, latency budgets and pagination, including checks across all pages.
@@ -221,6 +221,51 @@ Duva sends every request message, closes its side, then reads until the server e
 Interleaved send/expect conversations aren't supported, and a stream that never ends fails at
 `grpc.timeout`.
 
+### GraphQL
+
+```yaml
+tests:
+  - name: GetUser
+    graphql:
+      query: "query GetUser($id: ID!) { user(id: $id) { id name } }"   # or query_file: ./q.graphql
+      variables: { id: "42" }
+      operation: GetUser
+    expect:
+      status: 200
+      data: { user: { id: "42", name: Ada } }   # matches $.data
+      errors: []                                 # no errors (absent counts as [])
+
+  - name: unknown user
+    graphql: { query: "{ user(id: 7) { id } }" }
+    expect:
+      data: { user: null }
+      errors: [{ message: user not found, extensions: { code: NOT_FOUND } }]
+```
+
+It's sent as `POST /graphql` (change it with `path:`) with `{query, variables, operationName}`,
+using the HTTP config. GraphQL answers `200` even on failure, so assert `errors: []` on success
+paths. For cursor pagination, put the cursor into a variable:
+`next_to: body.variables.after`.
+
+### WebSockets
+
+```yaml
+tests:
+  - name: chat greets, then echoes
+    websocket:
+      path: /ws                       # ws:// or wss:// from http.base_url
+      send: [{ type: ping }, bye]     # strings sent as-is, anything else as JSON
+      receive: 2                      # stop after 2 messages (default: until the server closes)
+      wait: 2s                        # longest wait (default: http.timeout)
+    expect:
+      status: 101
+      body: [{ type: hello }, { type: pong }]
+```
+
+`body` is the ordered list of messages received. Reading stops at `receive` messages, when
+the server closes, or after `wait`. A refused handshake is asserted as plain HTTP (`status: 401`
+plus its body). Messages are all sent first, then read; interleaved steps aren't supported.
+
 ### Pagination
 
 Duva follows the next-page token and checks every page:
@@ -292,18 +337,20 @@ Retries re-send the request, so be careful with non-idempotent calls like `POST`
 
 | Key | Protocol | Meaning |
 |-----|----------|---------|
-| `status` | HTTP | exact status code |
-| `headers` | HTTP | listed headers must match (names are case-insensitive) |
+| `status` | HTTP, GraphQL, WebSocket | exact status code (`101` = WebSocket handshake accepted) |
+| `headers` | HTTP, GraphQL, WebSocket | listed headers must match (names are case-insensitive) |
 | `code` | gRPC | status code name: `OK`, `NOT_FOUND`, `INVALID_ARGUMENT`, … |
 | `message` | gRPC | exact status message |
 | `metadata` | gRPC | listed header/trailer metadata must match |
-| `body` | both | expected response body (see matching rules) |
-| `strict` | both | `true` = extra keys in the response fail |
-| `ignore` | both | JSONPaths removed before comparing: `$.a.b`, `$.items[0]`, `$.items[*].ts` |
-| `schema` | both | JSON Schema (draft 2020-12) the whole body must satisfy |
-| `max_items` | both | `{path, count}`: the array at `path` has at most `count` items |
-| `max_latency` | both | fail if the response takes longer, e.g. `300ms` |
-| `all_items` | both | with `paginate`: `count`, `count_from`, `unique_by`, `sorted_by` across all pages |
+| `body` | all | expected response body (see matching rules); the message list for streams and WebSockets |
+| `data` | GraphQL | expected `$.data`, same rules as `body` |
+| `errors` | GraphQL | expected `$.errors`; `[]` asserts none (an absent `errors` counts as `[]`) |
+| `strict` | all | `true` = extra keys in the response fail |
+| `ignore` | all | JSONPaths removed before comparing: `$.a.b`, `$.items[0]`, `$.items[*].ts` |
+| `schema` | all | JSON Schema (draft 2020-12) the whole body must satisfy |
+| `max_items` | all | `{path, count}`: the array at `path` has at most `count` items |
+| `max_latency` | all | fail if the response takes longer, e.g. `300ms` |
+| `all_items` | HTTP, gRPC, GraphQL | with `paginate`: `count`, `count_from`, `unique_by`, `sorted_by` across all pages |
 
 ### Matching rules
 

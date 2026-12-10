@@ -94,6 +94,7 @@ Third-party dependencies, each doing something not worth rewriting:
 | `google.golang.org/grpc`, `google.golang.org/protobuf` | gRPC client, `dynamicpb`, `protojson` |
 | `github.com/bufbuild/protocompile` | compiles `.proto` at runtime, so users don't need `protoc` |
 | `github.com/santhosh-tekuri/jsonschema/v6` | JSON Schema 2020-12 validation |
+| `github.com/coder/websocket` | WebSocket client: exposes the handshake response, so refused upgrades (401) are assertable |
 
 Everything else (HTTP, flags, concurrency, JSON, JSONPath) is the standard library
 or a few dozen lines of our own.
@@ -257,6 +258,28 @@ state, so retries start cleanly from page 1. Page failures are prefixed `page N:
 - On a non-OK status a unary body is `nil`; assert `code` and `message` instead.
   Streams keep the messages that arrived before the error (§3.17).
 
+### 3.20 GraphQL and WebSockets (v4)
+
+**GraphQL is not a new adapter.** The loader turns a `graphql:` block into an
+`HTTPRequest` (`POST`, JSON `{query, variables, operationName}`), so default
+headers, OAuth2, redaction, retries and body-cursor pagination
+(`next_to: body.variables.after`) all come for free. The only new behaviour is
+in `contract`: `data` and `errors` compile to `match.Body` values wrapped in
+their top-level key (`{data: …}`), and are matched against the same wrapper
+built from the response. So diff and ignore paths read `$.data.user.name`, and
+strictness covers only that subtree. An absent `errors` key is matched as `[]`.
+
+**WebSocket is the third `protocol` adapter** (`wsProto`, built on
+`github.com/coder/websocket`, because the standard library has no client and
+`x/net/websocket` hides the handshake status). It shares `http.base_url`
+(scheme swapped to `ws`/`wss`), timeout, default headers and OAuth2. A call
+dials, writes every `send` message as a text frame, then reads until
+`receive` messages, a close frame, or `wait`. The result fits `Response`
+unchanged: `Status` 101, handshake headers, and `Body` as the list of
+messages. A refused handshake returns the HTTP status and up to 1 KB of its
+body instead, so `401` contracts work. Each message is capped at 4 MB, and a
+test at 10,000 messages.
+
 ### 3.11 Secret masking
 
 Every value substituted from `${ENV}` in a **contract file** is replaced with
@@ -400,6 +423,7 @@ Every test goes through a module's public interface. Nothing tests past it.
 | `runner/runner_test.go` `TestEndToEnd` | `runner.New` + real `transport.NewClient` | real `httptest` and gRPC servers (dynamic messages from `testdata/users.proto`): headers, schema, strict + ignore, POST, redirects, HTTP and gRPC pagination, matchers, latency, retries, `all_items`, server/client/bidi streams (including a stream that fails midway). The gRPC contracts run three times: from `.proto` files, from a descriptor set, and over server reflection. Tests named `FAIL …` must fail. |
 | `runner/runner_test.go` `TestRunRejectsInvalidRequests` | `Runner.Run` | unknown gRPC method, request shape vs stream kind, paginating a stream, bad cursor target, missing protocol config: `Run` returns an error and sends nothing |
 | `transport/transport_test.go` | `NewClient`, `Call.Send` | OAuth2: one token for 8 concurrent calls, Basic client auth and scopes, a test's own `Authorization` wins, token errors fail the call; default headers merge under test headers |
+| `runner/runner_test.go` (v4 contracts) | `runner.New` + real `transport.NewClient` | GraphQL `data`/`errors` helpers, strict data, query files, cursor pagination via variables; WebSocket send/receive/wait, close by server, refused handshake (401), auth header, message caps |
 | `config/config_test.go` | `Load(path, env)` | environment deep-merge, unset vars in other environments ignored, unknown environment, credential-only `Secrets` |
 
 Run with `go test -race ./...`.
@@ -414,7 +438,9 @@ Run with `go test -race ./...`.
 | One shared gRPC connection | per-file connections if multiplexing becomes a bottleneck |
 | Secrets < 4 chars are not masked | — |
 | Pagination stops at the first failing page | report all pages if users ask |
-| Streams aren't interleaved: all requests are sent, then all responses read | add a conversation mode if bidi contracts need it |
+| Streams and WebSockets aren't interleaved: all messages are sent, then all responses read | add a conversation mode (`steps: [{send}, {expect}]`) if contracts need it |
+| WebSocket close codes aren't assertable; binary frames are compared like text (parsed as JSON if possible, else a string) | expose the close status in `Response` when someone needs it |
+| GraphQL is `POST` + JSON only (no `GET` queries, no multipart uploads) | add when needed |
 | A server stream that never ends runs until `grpc.timeout`; more than 10,000 messages is an error (memory bound) | add a `max_messages` stop if long-lived watch streams need testing |
 | Contract files can reference any environment variable and send it to the target | contracts are code: review them like code, and give CI jobs only the secrets they need |
 | Reflection uses `grpc.reflection.v1` only | fall back to `v1alpha` for old servers |

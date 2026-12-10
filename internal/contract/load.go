@@ -27,13 +27,15 @@ type fileSpec struct {
 }
 
 type testSpec struct {
-	Name     string        `yaml:"name"`
-	Tags     []string      `yaml:"tags"`
-	HTTP     *httpSpec     `yaml:"http"`
-	GRPC     *grpcSpec     `yaml:"grpc"`
-	Paginate *paginateSpec `yaml:"paginate"`
-	Retries  *int          `yaml:"retries"`
-	Expect   expectSpec    `yaml:"expect"`
+	Name      string         `yaml:"name"`
+	Tags      []string       `yaml:"tags"`
+	HTTP      *httpSpec      `yaml:"http"`
+	GRPC      *grpcSpec      `yaml:"grpc"`
+	GraphQL   *graphqlSpec   `yaml:"graphql"`
+	WebSocket *websocketSpec `yaml:"websocket"`
+	Paginate  *paginateSpec  `yaml:"paginate"`
+	Retries   *int           `yaml:"retries"`
+	Expect    expectSpec     `yaml:"expect"`
 }
 
 type httpSpec struct {
@@ -49,6 +51,26 @@ type grpcSpec struct {
 	Method   string            `yaml:"method"`
 	Metadata map[string]string `yaml:"metadata"`
 	Request  yaml.Node         `yaml:"request"`
+}
+
+// graphqlSpec is sent as an HTTP POST with a JSON body
+// {query, variables, operationName}.
+type graphqlSpec struct {
+	Path      string            `yaml:"path"` // default /graphql
+	Query     string            `yaml:"query"`
+	QueryFile string            `yaml:"query_file"` // relative to the contract file
+	Variables yaml.Node         `yaml:"variables"`
+	Operation string            `yaml:"operation"`
+	Headers   map[string]string `yaml:"headers"`
+}
+
+type websocketSpec struct {
+	Path    string            `yaml:"path"`
+	Query   map[string]string `yaml:"query"`
+	Headers map[string]string `yaml:"headers"`
+	Send    yaml.Node         `yaml:"send"`    // list of messages
+	Receive int               `yaml:"receive"` // stop after this many (0 = until close or wait)
+	Wait    time.Duration     `yaml:"wait"`    // how long to wait for messages (default http.timeout)
 }
 
 type paginateSpec struct {
@@ -71,6 +93,8 @@ type assertionsSpec struct {
 	Headers    map[string]string `yaml:"headers"`
 	Metadata   map[string]string `yaml:"metadata"`
 	Body       yaml.Node         `yaml:"body"`
+	Data       yaml.Node         `yaml:"data"`   // graphql: matches $.data
+	Errors     yaml.Node         `yaml:"errors"` // graphql: matches $.errors ([] when absent)
 	Schema     string            `yaml:"schema"`
 	Ignore     []string          `yaml:"ignore"`
 	Strict     *bool             `yaml:"strict"`
@@ -83,7 +107,8 @@ type assertionsSpec struct {
 
 func (a *assertionsSpec) empty() bool {
 	return a.Status == 0 && a.Code == "" && a.Message == nil && len(a.Headers) == 0 &&
-		len(a.Metadata) == 0 && a.Body.Kind == 0 && a.Schema == "" && a.MaxItems == nil &&
+		len(a.Metadata) == 0 && a.Body.Kind == 0 && a.Data.Kind == 0 && a.Errors.Kind == 0 &&
+		a.Schema == "" && a.MaxItems == nil &&
 		a.MaxLatency == 0 && len(a.Ignore) == 0
 }
 
@@ -153,7 +178,7 @@ func (s *testSpec) compile(dir string, strict bool, retries int, fileTags []stri
 	}
 
 	var err error
-	if t.Request, err = s.request(); err != nil {
+	if t.Request, err = s.request(dir); err != nil {
 		return nil, err
 	}
 	if s.Expect.Assertions.Strict != nil {
@@ -163,10 +188,31 @@ func (s *testSpec) compile(dir string, strict bool, retries int, fileTags []stri
 	return t, err
 }
 
-func (s *testSpec) request() (transport.Request, error) {
+// kind is the test's protocol block. Exactly one must be set.
+func (s *testSpec) kind() (string, error) {
+	var kinds []string
+	for k, set := range map[string]bool{"http": s.HTTP != nil, "grpc": s.GRPC != nil, "graphql": s.GraphQL != nil, "websocket": s.WebSocket != nil} {
+		if set {
+			kinds = append(kinds, k)
+		}
+	}
+	if len(kinds) != 1 {
+		return "", errors.New("exactly one of http, grpc, graphql or websocket is required")
+	}
+	return kinds[0], nil
+}
+
+func (s *testSpec) request(dir string) (transport.Request, error) {
 	var r transport.Request
-	if (s.HTTP == nil) == (s.GRPC == nil) {
-		return r, errors.New("exactly one of http or grpc is required")
+	kind, err := s.kind()
+	if err != nil {
+		return r, err
+	}
+	switch kind {
+	case "graphql":
+		return s.graphqlRequest(dir)
+	case "websocket":
+		return s.websocketRequest()
 	}
 	if s.Paginate != nil {
 		if s.Paginate.NextTo == "" {
@@ -208,9 +254,83 @@ func (s *testSpec) request() (transport.Request, error) {
 	return r, nil
 }
 
+func (s *testSpec) graphqlRequest(dir string) (transport.Request, error) {
+	var r transport.Request
+	g := s.GraphQL
+	if (g.Query == "") == (g.QueryFile == "") {
+		return r, errors.New("graphql needs exactly one of query or query_file")
+	}
+	query := g.Query
+	if g.QueryFile != "" {
+		p := g.QueryFile
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(dir, p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return r, fmt.Errorf("graphql.query_file: %w", err)
+		}
+		query = string(b)
+	}
+	body := map[string]any{"query": query}
+	if g.Variables.Kind != 0 {
+		v, err := decode(&g.Variables)
+		if err != nil {
+			return r, fmt.Errorf("graphql.variables: %w", err)
+		}
+		if _, ok := v.(map[string]any); !ok {
+			return r, errors.New("graphql.variables must be a map")
+		}
+		body["variables"] = v
+	}
+	if g.Operation != "" {
+		body["operationName"] = g.Operation
+	}
+	path := g.Path
+	if path == "" {
+		path = "/graphql"
+	}
+	if s.Paginate != nil {
+		if s.Paginate.NextTo == "" {
+			return r, errors.New("paginate.next_to is required")
+		}
+		r.CursorTo = s.Paginate.NextTo // e.g. body.variables.after
+	}
+	r.HTTP = &transport.HTTPRequest{Method: "POST", Path: path, Headers: g.Headers, Body: body, HasBody: true}
+	return r, nil
+}
+
+func (s *testSpec) websocketRequest() (transport.Request, error) {
+	var r transport.Request
+	w := s.WebSocket
+	if w.Path == "" {
+		return r, errors.New("websocket.path is required")
+	}
+	if w.Receive < 0 || w.Wait < 0 {
+		return r, errors.New("websocket.receive and wait must be positive")
+	}
+	if s.Paginate != nil {
+		return r, errors.New("paginate doesn't apply to websocket tests")
+	}
+	r.WebSocket = &transport.WebSocketRequest{Path: w.Path, Query: w.Query, Headers: w.Headers, Receive: w.Receive, Wait: w.Wait}
+	if w.Send.Kind != 0 {
+		v, err := decode(&w.Send)
+		if err != nil {
+			return r, fmt.Errorf("websocket.send: %w", err)
+		}
+		list, ok := v.([]any)
+		if !ok {
+			return r, errors.New("websocket.send must be a list of messages")
+		}
+		r.WebSocket.Send = list
+	}
+	return r, nil
+}
+
 func (s *testSpec) expectation(dir string, strict bool) (*expectation, error) {
 	e := &expectation{strict: strict}
-	ex, grpc := &s.Expect, s.GRPC != nil
+	ex := &s.Expect
+	kind, _ := s.kind() // validated by request()
 	if s.Paginate == nil {
 		if ex.EachPage != nil || ex.LastPage != nil || ex.AllItems != nil {
 			return nil, errors.New("each_page / last_page / all_items need a paginate block")
@@ -219,7 +339,7 @@ func (s *testSpec) expectation(dir string, strict bool) (*expectation, error) {
 			return nil, errors.New("expect is empty: a test must assert something")
 		}
 		var err error
-		e.single, err = ex.Assertions.compile(dir, grpc)
+		e.single, err = ex.Assertions.compile(dir, kind)
 		return e, err
 	}
 
@@ -244,7 +364,7 @@ func (s *testSpec) expectation(dir string, strict bool) (*expectation, error) {
 		if x.spec == nil {
 			continue
 		}
-		if *x.dst, err = x.spec.compile(dir, grpc); err != nil {
+		if *x.dst, err = x.spec.compile(dir, kind); err != nil {
 			return nil, err
 		}
 	}
@@ -257,8 +377,8 @@ func (s *testSpec) expectation(dir string, strict bool) (*expectation, error) {
 	return e, nil
 }
 
-func (a *assertionsSpec) compile(dir string, grpc bool) (*assertions, error) {
-	if grpc {
+func (a *assertionsSpec) compile(dir, kind string) (*assertions, error) {
+	if kind == "grpc" {
 		if a.Status != 0 || len(a.Headers) > 0 {
 			return nil, errors.New("grpc tests use code/message/metadata, not status/headers")
 		}
@@ -266,13 +386,16 @@ func (a *assertionsSpec) compile(dir string, grpc bool) (*assertions, error) {
 			return nil, fmt.Errorf("unknown grpc code %q", a.Code)
 		}
 	} else if a.Code != "" || a.Message != nil || len(a.Metadata) > 0 {
-		return nil, errors.New("http tests use status/headers, not code/message/metadata")
+		return nil, fmt.Errorf("%s tests use status/headers, not code/message/metadata", kind)
+	}
+	if kind != "graphql" && (a.Data.Kind != 0 || a.Errors.Kind != 0) {
+		return nil, errors.New("data and errors are graphql assertions; use body")
 	}
 	if a.MaxLatency < 0 {
 		return nil, errors.New("max_latency must be positive")
 	}
-	if len(a.Ignore) > 0 && a.Body.Kind == 0 {
-		return nil, errors.New("ignore needs a body to apply to")
+	if len(a.Ignore) > 0 && a.Body.Kind == 0 && a.Data.Kind == 0 && a.Errors.Kind == 0 {
+		return nil, errors.New("ignore needs a body, data or errors to apply to")
 	}
 
 	out := &assertions{status: a.Status, code: a.Code, message: a.Message, strict: a.Strict, maxLatency: a.MaxLatency}
@@ -287,14 +410,26 @@ func (a *assertionsSpec) compile(dir string, grpc bool) (*assertions, error) {
 	}
 	slices.SortFunc(out.headers, func(x, y header) int { return strings.Compare(x.name, y.name) })
 
-	if a.Body.Kind != 0 {
-		v, err := decode(&a.Body)
-		if err != nil {
-			return nil, fmt.Errorf("expect.body: %w", err)
+	// data and errors are bodies wrapped in their top-level key, so diff
+	// paths and ignore paths read $.data.user.name, as in the real response.
+	for _, b := range []struct {
+		node *yaml.Node
+		name string
+		dst  *match.Body
+	}{{&a.Body, "body", &out.body}, {&a.Data, "data", &out.data}, {&a.Errors, "errors", &out.errors}} {
+		if b.node.Kind == 0 {
+			continue
 		}
-		if out.body, err = match.CompileBody(v, a.Ignore); err != nil {
+		v, err := decode(b.node)
+		if err != nil {
+			return nil, fmt.Errorf("expect.%s: %w", b.name, err)
+		}
+		if b.name != "body" {
+			v = map[string]any{b.name: v}
+		}
+		if *b.dst, err = match.CompileBody(v, a.Ignore); err != nil {
 			// An unquoted {{ uuid }} is a YAML map with a map key, which JSON can't hold.
-			return nil, fmt.Errorf("expect.body: %w (matchers must be quoted: \"{{ uuid }}\")", err)
+			return nil, fmt.Errorf("expect.%s: %w (matchers must be quoted: \"{{ uuid }}\")", b.name, err)
 		}
 	}
 	if a.Schema != "" {

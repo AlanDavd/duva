@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bufbuild/protocompile"
+	"github.com/coder/websocket"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -119,6 +120,63 @@ tests:
     expect:
       all_items: {path: $.items, count_from: $.total, unique_by: $.id, sorted_by: $.id, order: asc}
 `)
+	write(t, dir, "users.graphql", `query Users($after: String) { users(first: 2, after: $after) { nodes { id } pageInfo { endCursor } } }`)
+	write(t, dir, "v4.yaml", `
+tags: [v4]
+tests:
+  - name: graphql query
+    graphql:
+      query: "query GetUser($id: ID!) { user(id: $id) { id name } }"
+      variables: {id: "42"}
+      operation: GetUser
+    expect:
+      status: 200
+      headers: {X-Operation: GetUser}
+      data: {user: {id: "42", name: Ada}}
+      errors: []
+  - name: graphql error helper
+    graphql: {query: "{ user(id: 7) { id } }"}
+    expect:
+      status: 200
+      data: {user: null}
+      errors: [{message: user not found, extensions: {code: NOT_FOUND}}]
+      ignore: ["$.errors[*].locations"]
+  - name: FAIL graphql unexpected errors
+    graphql: {query: "{ user(id: 7) { id } }"}
+    expect: {errors: []}
+  - name: FAIL graphql strict data
+    graphql: {query: "query($id: ID!) { user(id: $id) { id name } }", variables: {id: "42"}}
+    expect: {strict: true, data: {user: {id: "42"}}}
+  - name: graphql cursor pagination from a query file
+    graphql: {query_file: ./users.graphql}
+    paginate: {next_from: $.data.users.pageInfo.endCursor, next_to: body.variables.after}
+    expect:
+      each_page: {status: 200, errors: []}
+      all_items: {path: $.data.users.nodes, count: 3, unique_by: $.id}
+  - name: websocket conversation until the server closes
+    websocket: {path: /ws, send: [{type: ping}, bye]}
+    expect:
+      status: 101
+      body: [{type: hello}, {echo: {type: ping}}]
+  - name: websocket stops after receive messages
+    websocket: {path: /ws, send: [{n: 1}, {n: 2}, {n: 3}], receive: 2}
+    expect: {status: 101, body: [{type: hello}, {echo: {n: 1}}]}
+  - name: websocket wait ends a quiet connection
+    websocket: {path: /ws, wait: 100ms}
+    expect: {status: 101, body: [{type: hello}], max_latency: 2s}
+  - name: FAIL websocket sequence differs
+    websocket: {path: /ws, send: [{n: 1}, bye]}
+    expect: {body: [{type: hello}, {echo: {n: 2}}]}
+  - name: websocket handshake refused is an http response
+    websocket: {path: /ws-auth}
+    expect: {status: 401, body: {error: unauthorized}}
+  - name: websocket with auth header
+    websocket: {path: /ws-auth, headers: {Authorization: "Bearer ${TEST_TOKEN}"}, send: [bye]}
+    expect: {status: 101, body: [{type: hello}]}
+  - name: FAIL websocket max messages
+    websocket: {path: /ws, send: [{n: 1}, {n: 2}, bye]}
+    expect: {status: 101, max_items: {path: $, count: 2}}
+`)
 	write(t, dir, "grpc.yaml", `
 tags: [grpc]
 tests:
@@ -159,8 +217,8 @@ tests:
 	cfg.GRPC.Address, cfg.GRPC.Timeout = grpcAddr, 5e9
 	cfg.GRPC.ProtoPaths, cfg.GRPC.ProtoFiles = []string{"testdata"}, []string{"users.proto"}
 	retryDelay = time.Millisecond
-	if ran := runAll(t, cfg, dir, "http.yaml", "grpc.yaml", "v2.yaml"); ran != 26 {
-		t.Errorf("ran %d tests, want 26", ran)
+	if ran := runAll(t, cfg, dir, "http.yaml", "grpc.yaml", "v2.yaml", "v4.yaml"); ran != 38 {
+		t.Errorf("ran %d tests, want 38", ran)
 	}
 
 	// The same gRPC contracts with descriptors from a descriptor set and
@@ -238,6 +296,7 @@ func TestRunRejectsInvalidRequests(t *testing.T) {
 		"one2client":  "tests: [{name: x, grpc: {method: test.v1.Users/Join, request: {name: a}}, expect: {code: OK}}]",
 		"cursor":      "tests: [{name: x, grpc: {method: test.v1.Users/List}, paginate: {next_from: $.n, next_to: query.c}, expect: {each_page: {code: OK}}}]",
 		"nohttp":      "tests: [{name: x, http: {method: GET, path: /}, expect: {status: 200}}]",
+		"nows":        "tests: [{name: x, websocket: {path: /ws}, expect: {status: 101}}]",
 	} {
 		f, err := contract.Load(write(t, dir, name+".yaml", body), contract.Defaults{})
 		if err != nil {
@@ -316,9 +375,69 @@ func startHTTP(t *testing.T) string {
 			w.WriteHeader(503)
 		}
 	})
+	mux.HandleFunc("POST /graphql", graphql)
+	mux.HandleFunc("GET /ws", wsEcho)
+	mux.HandleFunc("GET /ws-auth", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer s3cr3t-token" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(401)
+			fmt.Fprint(w, `{"error":"unauthorized"}`)
+			return
+		}
+		wsEcho(w, r)
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// graphql fakes two fields: user(id) and users(after) with cursor pages.
+func graphql(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query         string         `json:"query"`
+		Variables     map[string]any `json:"variables"`
+		OperationName string         `json:"operationName"`
+	}
+	if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&req) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Operation", req.OperationName)
+	switch {
+	case strings.Contains(req.Query, "users("):
+		pages := map[any]string{
+			nil:  `{"data":{"users":{"nodes":[{"id":"1"},{"id":"2"}],"pageInfo":{"endCursor":"c2"}}}}`,
+			"c2": `{"data":{"users":{"nodes":[{"id":"3"}],"pageInfo":{"endCursor":null}}}}`,
+		}
+		fmt.Fprint(w, pages[req.Variables["after"]])
+	case req.Variables["id"] == "42":
+		fmt.Fprint(w, `{"data":{"user":{"id":"42","name":"Ada"}}}`)
+	default:
+		fmt.Fprint(w, `{"data":{"user":null},"errors":[{"message":"user not found","locations":[{"line":1,"column":3}],"extensions":{"code":"NOT_FOUND"}}]}`)
+	}
+}
+
+// wsEcho greets, echoes each JSON message as {"echo": msg}, and closes on "bye".
+func wsEcho(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	ctx := r.Context()
+	conn.Write(ctx, websocket.MessageText, []byte(`{"type":"hello"}`))
+	for {
+		_, msg, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		if string(msg) == "bye" {
+			conn.Close(websocket.StatusNormalClosure, "bye")
+			return
+		}
+		conn.Write(ctx, websocket.MessageText, []byte(`{"echo":`+string(msg)+`}`))
+	}
 }
 
 // startGRPC serves test.v1.Users with dynamic messages built from the same

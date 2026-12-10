@@ -9,7 +9,7 @@ When a service is upgraded or rewritten (for example, Python to Go or a monolith
 - A **CLI tool** written in **Go** and shipped as a single static binary. There is no UI and no daemon.
 - Contracts are **hand-written YAML files**. Each one declares an input request and its expected output.
 - Duva sends the requests to a target service, checks the responses against the expectations, and **exits 0 or 1**. That is all it needs to fit into any CI pipeline.
-- It is protocol-agnostic by design. **It supports HTTP and gRPC (unary and streaming)**, and other protocols come later (see §10).
+- It is protocol-agnostic by design. **It supports HTTP, gRPC (unary and streaming), GraphQL and WebSockets**, and message queues come later (see §10).
 
 ### Non-goals (v1)
 - **Seeding or cleaning test data.** The user prepares state before running Duva, using fixtures, migrations or scripts.
@@ -273,6 +273,62 @@ At least one of `count`, `count_from`, `unique_by` or `sorted_by` is required. V
 - For offset- or page-number pagination, set `next_from` to the field that holds the next offset or page number. The mechanism is the same.
 - gRPC uses the same block, with `next_to: request.<field>`.
 
+### 5.4 GraphQL test
+
+A `graphql:` block is sent as `POST {http.base_url}{path}` with a JSON body
+`{query, variables, operationName}`. It uses the HTTP config: timeout, default
+headers and OAuth2.
+
+```yaml
+  - name: GetUser
+    graphql:
+      path: /graphql                 # default
+      query: |
+        query GetUser($id: ID!) { user(id: $id) { id name } }
+      # query_file: ./queries/get_user.graphql   (instead of query, relative to this file)
+      variables: {id: "42"}
+      operation: GetUser             # sent as operationName
+      headers: {X-Tenant: acme}
+    expect:
+      status: 200
+      data: {user: {id: "42", name: Ada}}   # matches $.data
+      errors: []                             # no errors (an absent errors key counts as [])
+
+  - name: unknown user
+    graphql: {query: "{ user(id: 7) { id } }"}
+    expect:
+      data: {user: null}
+      errors: [{message: user not found, extensions: {code: NOT_FOUND}}]
+      ignore: ["$.errors[*].locations"]
+```
+
+- `data` and `errors` are `body` assertions on `$.data` and `$.errors`, with the same subset/strict rules, matchers and ignore paths (written from the response root: `$.data.user.updatedAt`).
+- GraphQL servers answer `200` even when a query fails, so assert `errors: []` on success paths.
+- Cursor pagination works by putting the cursor into a variable: `paginate: {next_from: $.data.users.pageInfo.endCursor, next_to: body.variables.after}`.
+
+### 5.5 WebSocket test
+
+```yaml
+  - name: subscription greets, then echoes
+    websocket:
+      path: /ws                      # ws:// or wss:// from http.base_url
+      query: {room: lobby}
+      headers: {Sec-WebSocket-Protocol: chat}
+      send:                          # text frames: strings as-is, anything else as JSON
+        - {type: subscribe, topic: users}
+        - bye
+      receive: 2                     # stop after 2 messages (default: until the server closes)
+      wait: 2s                       # longest wait for them (default: http.timeout)
+    expect:
+      status: 101                    # handshake accepted
+      body: [{type: hello}, {type: subscribed, topic: users}]
+```
+
+- `body` is the list of messages received, in order. JSON messages are parsed, and anything else is a string.
+- Reading stops at `receive` messages, when the server closes, or after `wait`. Reaching `wait` is not an error, so "nothing else arrives within 2s" is asserted by listing exactly the expected messages.
+- If the handshake is refused, `status`, `headers` and `body` are the HTTP response (for example `401` and its JSON error), so auth contracts can be tested.
+- All messages are sent right after connecting, then Duva reads. Interleaved send/expect steps are not supported. The close code is not asserted.
+
 ## 6. Matching rules
 
 ### 6.1 Strictness (configurable per test)
@@ -377,6 +433,7 @@ internal/report          New → Reporter: masking, terminal + JSON sinks
 - `google.golang.org/grpc` and `google.golang.org/protobuf` (`dynamicpb`, `protojson`): gRPC calls with dynamic messages.
 - `github.com/bufbuild/protocompile`: compiles `.proto` files at runtime, so `protoc` is not needed.
 - `github.com/santhosh-tekuri/jsonschema/v6`: JSON Schema validation.
+- `github.com/coder/websocket`: WebSocket client.
 - The standard library covers everything else, including HTTP, the CLI, concurrency and JSON. JSONPath is hand-rolled because the subset in §6.2 is about 50 lines of code.
 
 **Key internal shape**: every protocol executor turns a request into a normalised result: `{status, headers, body(any JSON)}`. Matching, pagination and reporting only ever see that shape. A new protocol adds an executor and nothing else.
@@ -425,8 +482,8 @@ internal/report          New → Reporter: masking, terminal + JSON sinks
 - [x] OAuth2 client-credentials token fetching
 
 ### v4: more protocols (each is a new executor behind the normalised result shape)
-- [ ] **GraphQL**: `graphql:` block with query, variables and operation name, plus helpers for the `errors` array
-- [ ] **WebSockets**: connect, send messages, assert the received sequence and timeouts
+- [x] **GraphQL**: `graphql:` block with query, variables and operation name, plus helpers for the `errors` array
+- [x] **WebSockets**: connect, send messages, assert the received sequence and timeouts
 - [ ] **Message queues** (Kafka, RabbitMQ, SQS): publish an input message, then assert the output event on a topic or queue
 
 ### Later / ideas

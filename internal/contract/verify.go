@@ -34,7 +34,9 @@ type assertions struct {
 	message    *string
 	headers    []header // HTTP headers or gRPC metadata, sorted by name
 	body       match.Body
-	strict     *bool // overrides the test's strictness for this block
+	data       match.Body // graphql: compiled as {data: ...}
+	errors     match.Body // graphql: compiled as {errors: ...}
+	strict     *bool      // overrides the test's strictness for this block
 	schema     *jsonschema.Schema
 	maxLatency time.Duration
 	maxItems   *maxItems
@@ -135,11 +137,30 @@ func (a *assertions) check(resp *transport.Response, strict bool) []string {
 			fail("header %s  expected %q   got %q", h.name, h.want, got)
 		}
 	}
+	if a.strict != nil {
+		strict = *a.strict
+	}
 	if a.body != nil {
-		if a.strict != nil {
-			strict = *a.strict
-		}
 		for _, d := range a.body.Match(resp.Body, strict) {
+			out = append(out, d.String())
+		}
+	}
+	if a.data != nil {
+		got := map[string]any{}
+		if v, ok := resp.Body.(map[string]any)["data"]; ok {
+			got["data"] = v
+		}
+		for _, d := range a.data.Match(got, strict) {
+			out = append(out, d.String())
+		}
+	}
+	if a.errors != nil {
+		// GraphQL omits "errors" when there are none: treat that as [].
+		got := map[string]any{"errors": []any{}}
+		if v, ok := resp.Body.(map[string]any)["errors"]; ok {
+			got["errors"] = v
+		}
+		for _, d := range a.errors.Match(got, strict) {
 			out = append(out, d.String())
 		}
 	}
