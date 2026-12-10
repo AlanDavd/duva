@@ -19,6 +19,7 @@ import (
 	"duva/internal/contract"
 	"duva/internal/report"
 	"duva/internal/runner"
+	"duva/internal/transport"
 )
 
 const (
@@ -98,57 +99,38 @@ func run(args []string) (int, error) {
 	if err != nil {
 		return exitConfig, err
 	}
-	var files []*contract.File
-	var errs []error
-	for _, p := range paths {
-		f, err := contract.Load(p)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		files = append(files, f)
-	}
-	if err := errors.Join(errs...); err != nil {
+	files, err := contract.LoadAll(paths, contract.Defaults{Strict: cfg.Defaults.Strict, Retries: cfg.Defaults.Retries})
+	if err != nil {
 		return exitConfig, err
 	}
-
 	var tagList []string
 	if *tags != "" {
 		tagList = strings.Split(*tags, ",")
 	}
-	files = runner.Select(files, tagList)
+	files = contract.Select(files, tagList)
 	if len(files) == 0 {
 		return exitConfig, fmt.Errorf("no tests match tags %q", *tags)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	r, err := runner.New(ctx, cfg, files)
-	if err != nil {
-		return exitConfig, err
-	}
-	defer r.Close()
+	client := transport.NewClient(cfg)
+	defer client.Close()
 
-	start := time.Now()
 	termOut := os.Stdout
 	if jsonPath == "-" {
 		termOut = os.Stderr // keep stdout clean for the JSON document
 	}
-	out := &report.Terminal{W: termOut, Color: useColor(termOut)}
-	jsonOut := &report.JSON{}
-	r.Run(ctx, files, *concurrency, func(f runner.FileResult) {
-		f = report.Mask(f)
-		out.File(f)
-		jsonOut.File(f)
-	})
-	elapsed := time.Since(start)
-	out.Summary(elapsed)
-	if jsonPath != "" {
-		if err := jsonOut.Write(jsonPath, elapsed); err != nil {
-			return exitConfig, fmt.Errorf("writing report: %w", err)
-		}
+	out := report.New(report.Options{Terminal: termOut, Color: useColor(termOut), JSONPath: jsonPath})
+	start := time.Now()
+	if err := runner.New(client, *concurrency).Run(ctx, files, out.File); err != nil {
+		return exitConfig, err
 	}
-	if out.Failed > 0 {
+	summary, err := out.Finish(time.Since(start))
+	if err != nil {
+		return exitConfig, fmt.Errorf("writing report: %w", err)
+	}
+	if summary.Failed > 0 {
 		return exitFail, nil
 	}
 	return exitPass, nil

@@ -10,50 +10,81 @@ has been validated.** A typo in a contract should fail in milliseconds with exit
 code 2, not after half the suite has hit staging.
 
 ```
- duva.yaml ──► config.Load ─┐
-                            │  (${ENV} expanded, unknown keys rejected)
- contracts/*.yaml ──► contract.Load ──► runner.Select(--tags) ──► runner.New
-                     (parse + validate:     (filter tests)      (build transports,
-                      schemas compiled,                          compile .proto,
-                      paths parsed,                              resolve gRPC methods)
-                      bodies normalized)                               │
-                                                                       ▼
-                     report.Terminal ◄── FileResult ◄── runner.Run (files ∥, tests in order)
-                       (mask secrets,                       │
-                        exit 0/1)                           ▼
-                                               transport.HTTP / transport.GRPC
-                                                            │
-                                                            ▼
-                                                 transport.Response ──► check()
-                                                 (protocol-neutral)    (match.Compare,
-                                                                        JSON Schema, …)
+ duva.yaml ──► config.Load
+                 │ (${ENV} expanded, unknown keys rejected)
+                 ▼
+ contracts ──► contract.LoadAll ──► contract.Select(--tags)
+               (parse, validate, compile:            │
+                bodies, matchers, schemas, paths)    ▼
+                                    runner.New(transport.NewClient(cfg)).Run
+                                      1. client.Check(every request)  ── invalid? exit 2, nothing sent
+                                      2. per test:  call := client.Call(test.Request)
+                                                    v    := test.Verifier()
+                                                    loop: resp := call.Send()
+                                                          failures, next, more := v.Check(resp)
+                                                          call.SetCursor(next)
+                                      │
+                                      ▼ FileResult (in file order)
+                                    report.New(...).File / Finish ── exit 0/1
 ```
 
 Exit codes come out of this flow naturally:
 
 | Stage | Outcome | Exit |
 |-------|---------|------|
-| config / contract / proto / tag selection fails | nothing sent | **2** |
+| config / contract / proto / tag selection / request check fails | nothing sent | **2** |
 | all tests ran, at least one failed | report printed | **1** |
 | all tests ran and passed | report printed | **0** |
 
 Network errors (connection refused, timeout) are **test failures (1)**, not config
 errors: an unreachable new service is exactly the thing a contract test should catch.
 
-## 2. Package layout
+## 2. Modules and their interfaces
+
+Each package is a **deep module**: a small exported interface, and everything
+else unexported. Where the implementation varies, the package exports an
+interface type with an unexported implementation behind a constructor.
+
+| Package | Interface (everything a caller sees) | Hidden behind it |
+|---------|--------------------------------------|------------------|
+| `config` | `Load(path) (*Config, error)`, `Decode(yaml, out)` | `${ENV}` expansion on the YAML tree, unknown-key rejection, defaults |
+| `match` | `CompileBody(expected, ignore) (Body, error)` → `Body.Match(actual, strict) []Diff`; `CompileText(s) (Text, error)`; `ParsePath(s) (Path, error)`; `ParseJSON`, `Show` | canonical JSON, exact big-number comparison, `{{ matchers }}`, ignore-path deletion on copies, JSONPath parser |
+| `transport` | `NewClient(cfg) Client` → `Check(Request)`, `Call(Request) (Call, error)`, `Close()`; `Call.Send / SetCursor / String`; data types `Request`, `Response` | HTTP and gRPC adapters behind an internal `protocol` seam, lazy setup, `.proto` compilation, dynamic messages, cursor injection, request copying |
+| `contract` | `LoadAll / Load(path, Defaults) → *File`, `Select(files, tags)`; `Test{Name, Tags, Retries, Request}`; `Test.Verifier() Verifier` → `Check(resp) (failures, next, more)` | YAML schema, every validation rule, strictness/retry precedence, assertion checks, pagination state, `all_items` |
+| `runner` | `New(client, concurrency) Runner` → `Run(ctx, files, onFile) error`; data types `FileResult`, `TestResult` | request pre-checks, worker pool, in-order streaming, retries with backoff, the send → verify → cursor loop |
+| `report` | `New(Options) Reporter` → `File(FileResult)`, `Finish(elapsed) (Summary, error)` | secret masking, counting, fan-out to terminal and JSON adapters behind an internal `sink` seam |
+
+What each interface buys:
+
+- **The runner knows no protocol and no assertion.** It drives a `transport.Call`
+  and a `contract.Verifier`. Adding WebSockets changes `transport`; adding an
+  assertion changes `contract`. Neither touches `runner`.
+- **A contract's whole meaning lives in `contract`.** Parsing, validation and
+  verification change together, in one package. Previously the runner reached
+  into compiled assertion fields.
+- **The Verifier is testable without a network.** `contract_test.go` drives
+  pagination, `all_items` and `max_pages` by passing hand-built responses to `Check`.
+- **Masking can't be forgotten.** Masking happens inside `report`, before any sink,
+  so a new output format can't leak secrets.
+- **Dependencies are passed in, not created.** `runner.New` takes a `transport.Client`, so
+  a fake client can replace the real one in tests.
+
+Dependencies point one way:
 
 ```
-cmd/duva/main.go           CLI: init, run, flags, contract discovery, exit codes
-internal/config            duva.yaml + the ${ENV}-expanding YAML decoder
-internal/contract          contract types, loading, all offline validation
-internal/match             JSON comparison (subset/strict) + JSONPath subset
-internal/transport         HTTP and gRPC executors → transport.Response
-internal/runner            scheduling, pagination loop, assertion checks
-internal/report            terminal output, secret masking
+cmd/duva ──► runner ──► contract ──► transport ──► config
+   │           ▲           │             │
+   └► report ──┘           └──► match ◄──┘
 ```
 
-Dependencies point one way: `cmd → runner → {transport, contract, match, config}`,
-`report → runner`. `match` depends on nothing internal, so it is trivially testable.
+`match` and `config` depend on nothing internal.
+
+Two interfaces have **real seams with two adapters**: `transport.protocol` (HTTP,
+gRPC) and `report.sink` (terminal, JSON). Those are where new protocols and new
+report formats plug in. `Client`, `Verifier`, `Runner`, `Reporter`, `Body`, `Text`
+and `Path` are exported interfaces so callers depend on behaviour, not on a struct
+layout. `Config`, `File`, `Test`, `Request`, `Response` and the result types stay
+plain structs, because they are data, not behaviour.
 
 Third-party dependencies, each doing something not worth rewriting:
 
@@ -84,9 +115,9 @@ type Response struct {
 }
 ```
 
-Matching, pagination and reporting only see `Response`. That is the seam for
-future protocols (GraphQL, WebSockets, queues): a new protocol is a new
-transport plus a request block in the contract, nothing else changes.
+Verification, pagination and reporting only see `Response`. A future protocol
+(GraphQL, WebSockets, queues) is a new adapter behind `transport`'s internal
+`protocol` seam, plus a request block in the contract. The runner doesn't change.
 
 gRPC responses become JSON via `protojson`, so `body`, `ignore`, `schema` and
 `max_items` work identically for both protocols.
@@ -109,8 +140,8 @@ The same decoder is used for `duva.yaml` and contract files.
 ### 3.3 Canonical JSON and number comparison
 
 Both sides of a comparison are normalized to `map[string]any`, `[]any`, `string`,
-`bool`, `nil` and `json.Number` (`match.Normalize`, a JSON round-trip with
-`UseNumber`). Numbers are compared with `big.Rat`, so:
+`bool`, `nil` and `json.Number` (a JSON round-trip with `UseNumber`, inside
+`match`; request bodies get the same treatment at load time). Numbers are compared with `big.Rat`, so:
 
 - `1` equals `1.0` (YAML int vs JSON float),
 - `9007199254740993` is compared exactly (float64 would round it, which matters for int64 IDs),
@@ -119,8 +150,9 @@ Both sides of a comparison are normalized to `map[string]any`, `[]any`, `string`
 ### 3.4 "Absent" vs `null`
 
 `body: null` (the field must be present and null) is different from no `body`
-at all (don't check). A Go `any` can't tell them apart, so request/expect bodies
-are captured as `yaml.Node`. `Kind == 0` means the key wasn't written.
+at all (don't check). A Go `any` can't tell them apart, so the private YAML schema
+in `contract` captures bodies as `yaml.Node`. `Kind == 0` means the key wasn't
+written. No `yaml` type leaks out of `contract`.
 
 ### 3.5 Matching semantics (`internal/match`)
 
@@ -140,7 +172,7 @@ JSONPath is a deliberate subset: `$`, `.key`, `[N]`, `[*]`. `next_from` and
 
 ### 3.6 Validation happens at load time
 
-`contract.Load` does all offline work once, before anything runs:
+`contract.Load` compiles each file once, before anything runs:
 
 - exactly one of `http`/`grpc`; assertions valid for that protocol
   (`status` on gRPC is an error, not ignored);
@@ -148,13 +180,16 @@ JSONPath is a deliberate subset: `$`, `.key`, `[N]`, `[*]`. `next_from` and
 - expected bodies normalized, ignore paths parsed, JSON Schemas compiled
   (relative to the contract file);
 - a test that asserts nothing is an error;
-- `paginate` requires `each_page`/`last_page` and forbids top-level assertions,
-  so where an assertion applies is never ambiguous.
+- `paginate` requires `each_page`/`last_page`/`all_items` and forbids top-level
+  assertions, so where an assertion applies is never ambiguous.
 
-`runner.New` then does the checks that need config: `base_url` / `address` present
-for the protocols actually used, `.proto` files compile, and every gRPC method
-exists and is unary. Transports are only created for protocols the selected
-tests use, so an HTTP-only suite never needs gRPC config.
+`runner.Run` then calls `transport.Client.Check` on every selected request. That
+covers the checks that need config: `base_url` / `address` present for the
+protocols actually used, `.proto` files compile, every gRPC method exists and is
+unary, and `next_to` points somewhere this protocol supports. Protocols are set up
+lazily, on the first request that needs them, so an HTTP-only suite never needs
+gRPC config. A protocol-level problem (say, no `grpc.address`) is reported once,
+not once per test.
 
 ### 3.7 Execution model
 
@@ -174,22 +209,27 @@ sem  := make(chan struct{}, concurrency)    // bounds files in flight
 
 ### 3.8 Pagination
 
-`runner.prepare` builds a **mutable copy** of the test's request and returns three
-closures: `send`, `setNext(token)` and `describe`. The pagination loop is then
-protocol-agnostic:
+Pagination is split across the two modules that own its halves, and the runner
+only connects them:
 
-```
-for page := 1; ; page++ {
-    resp := send()
-    next := resp.Body at next_from            // missing / null / "" → last page
-    check each_page (and last_page if last)   // first failing page stops the test
-    if last → pass
-    if page == max_pages → fail               // guards against servers that never stop
-    setNext(next)                             // query.X | header.X | body.a.b | request.a.b
+| Concern | Owner |
+|---------|-------|
+| where the next token is (`next_from`), page assertions, `max_pages`, `all_items` | `contract.Verifier` |
+| where the token goes (`next_to`: `query.X` / `header.X` / `body.a.b` / `request.a.b`) | `transport.Call.SetCursor` |
+| the loop | `runner` |
+
+```go
+call, v := client.Call(t.Request), t.Verifier()
+for {
+    resp := call.Send(ctx)
+    failures, next, more := v.Check(resp)   // missing / null / "" next → more = false
+    if len(failures) > 0 || !more { return }
+    call.SetCursor(next)
 }
 ```
 
-Failures are prefixed `page N:` so you know which page broke.
+Each `Call` owns a deep copy of the request and each `Verifier` owns its page
+state, so retries start cleanly from page 1. Page failures are prefixed `page N:`.
 
 ### 3.9 HTTP transport details
 
@@ -226,10 +266,10 @@ would mangle all output.
 ### 3.12 Matchers (v2)
 
 An expected **string** of the form `"{{ ... }}"` is a matcher (`match/matcher.go`).
-`match.Compare` checks it when it reaches a string, so matchers work at any depth,
-inside arrays, and in headers and metadata (`match.StringMatches`).
+`Body.Match` checks it whenever the comparison reaches a string, so matchers work at
+any depth and inside arrays. `Text.Match` does the same for headers and metadata.
 
-- `match.ValidateMatchers` walks every expected body and header at **load time**, so
+- `CompileBody` and `CompileText` validate every matcher at **load time**, so
   `{{ uuidd }}` or a bad regex is exit 2, not a confusing failure later.
 - An *unquoted* `{{ uuid }}` is a YAML flow map with a map key, which can't become JSON.
   The load error says so and tells the user to quote it.
@@ -240,23 +280,24 @@ inside arrays, and in headers and metadata (`match.StringMatches`).
 ### 3.13 Latency budgets (v2)
 
 `Response.Duration` covers request start to **last body byte**, because a slow body
-is a slow response. `check()` compares it to `max_latency`. With pagination the budget
+is a slow response. The `Verifier` compares it to `max_latency`. With pagination the budget
 lives in `each_page`/`last_page` and applies per request.
 
 ### 3.14 Retries (v2)
 
 `runFile` wraps `runTest` in a retry loop. Retrying the whole test is correct because
-`prepare` builds a fresh copy of the request each time, so a retried pagination test
-starts again from page 1.
+each attempt gets a new `Call` (a fresh copy of the request) and a new `Verifier`
+(fresh page state), so a retried pagination test starts again from page 1.
 
-- Effective retries: `duva.yaml defaults.retries` → test `retries` (0–10).
+- Effective retries are worked out by `contract` (`duva.yaml defaults.retries` → test
+  `retries`, 0–10) and exposed as `Test.Retries`.
 - Backoff is linear (0.5s × attempt) and is cancelled by Ctrl-C.
 - `TestResult.Attempts` is set, and reporters flag tests that passed after more than one attempt as flaky.
 
 ### 3.15 Cross-page checks: `all_items` (v2)
 
-The pagination loop appends each page's items (`all_items.path`) to one list and keeps
-the first page's body. After the last page, `checkAllItems` runs:
+The `Verifier` appends each page's items (`all_items.path`) to one list and keeps
+the first page's body. After the last page it runs:
 
 | Check | How |
 |-------|-----|
@@ -270,25 +311,28 @@ as a page failure first.
 ### 3.16 Reporting pipeline (v2)
 
 ```
-FileResult ──► report.Mask ──► report.Terminal (stdout, or stderr with json:-)
-                         └──► report.JSON     (collected, written once at the end)
+Reporter.File ──► mask + count ──► terminal sink (stdout, or stderr with json:-)
+                               └──► json sink     (collected, written by Finish)
 ```
 
-Masking moved out of the terminal reporter into `report.Mask`, so **every** reporter
-gets the same redacted results and a new format can't leak secrets by forgetting to
-mask. `Mask` returns a copy and leaves its input unchanged. Adding JUnit later is one more `File`
-sink plus a `--report junit:PATH` case.
+Masking happens once, inside `report`, before results reach any sink. Every
+format gets the same redacted results, and a new format can't leak secrets by
+forgetting to mask. Masking works on a copy, so the input isn't modified. Adding JUnit
+later is one more `sink` adapter plus a `--report junit:PATH` case.
 
 ## 4. Testing
 
-| Test | What it covers |
-|------|----------------|
-| `internal/match/match_test.go` | subset vs strict, exact big-int comparison, type mismatches, array order/length, JSONPath get/delete |
-| `internal/runner/runner_test.go` `TestEndToEnd` | real `httptest` server and a real gRPC server (dynamic messages from `testdata/users.proto`), with contracts loaded from YAML. Covers headers, schema, strict + ignore, POST bodies, redirects, HTTP and gRPC pagination, `max_pages`, gRPC metadata and status codes. Tests named `FAIL …` must fail. |
-| `internal/match/match_test.go` `TestMatchers` | every matcher passing and failing, load-time validation, header matching |
-| `internal/report/report_test.go` | masking without changing the input, JSON report structure |
-| `TestEndToEnd` (v2 cases) | matchers, latency in and over budget, retries recovering a flaky endpoint vs. running out, `all_items` passing and catching duplicates, disorder and a wrong total |
-| `internal/runner/runner_test.go` `TestContractValidation` | every exit-2 path: unknown keys, both protocols, empty expect, bad code names, `each_page` without `paginate`, unset env, wrong-protocol assertions, wildcard in `next_from`, unknown/streaming gRPC methods |
+Every test goes through a module's public interface. Nothing tests past it.
+
+| Test | Interface exercised | What it covers |
+|------|---------------------|----------------|
+| `match/match_test.go` | `CompileBody`, `CompileText`, `ParsePath` | subset vs strict, exact big integers, types, array order/length, ignore paths (and that `actual` isn't mutated), every matcher, compile-time errors |
+| `contract/contract_test.go` `TestLoadRejectsBadContracts` | `Load` | every load-time exit-2 path: unknown keys, missing name, both protocols, empty expect, bad code names, `each_page` without `paginate`, unset env, wrong-protocol assertions, unquoted/unknown matchers, bad retries/latency, wildcard `next_from`, missing schema |
+| `contract/contract_test.go` `TestDefaultsTagsAndSelect` | `Load`, `Select`, `Verifier` | file/test tag merge, retry and strictness precedence, `Select` leaving its input unchanged |
+| `contract/contract_test.go` `TestVerifierPagination` | `Verifier.Check` | pagination with no network: cursor hand-off, last page, `all_items` count/duplicates, `max_pages`, fresh state per run |
+| `report/report_test.go` | `New`, `Reporter` | masking in terminal and JSON, input not modified, summary and JSON agree |
+| `runner/runner_test.go` `TestEndToEnd` | `runner.New` + real `transport.NewClient` | real `httptest` and gRPC servers (dynamic messages from `testdata/users.proto`): headers, schema, strict + ignore, POST, redirects, HTTP and gRPC pagination, matchers, latency, retries, `all_items`. Tests named `FAIL …` must fail. |
+| `runner/runner_test.go` `TestRunRejectsInvalidRequests` | `Runner.Run` | unknown/streaming gRPC methods, bad cursor target, missing protocol config: `Run` returns an error and sends nothing |
 
 Run with `go test -race ./...`.
 

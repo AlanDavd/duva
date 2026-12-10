@@ -297,11 +297,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design.
 ```
 cmd/duva/main.go         CLI: subcommand dispatch with stdlib flag (no framework)
 internal/config          duva.yaml loading + ${VAR} expansion
-internal/contract        contract file parsing + validation (unknown fields = error)
-internal/match           subset/strict compare, JSONPath subset (ignore paths)
-internal/transport       HTTP + gRPC unary executors → one Response shape
-internal/runner          file-level worker pool, serial tests per file, tags, pagination, checks
-internal/report          terminal reporter
+internal/contract        Load → Test{Request} + Verifier: parsing, validation, every assertion
+internal/match           CompileBody/CompileText/ParsePath: subset/strict compare, matchers, JSONPath
+internal/transport       NewClient → Client/Call: HTTP + gRPC adapters → one Response shape
+internal/runner          New(client) → Runner: pre-checks, worker pool, retries, send/verify loop
+internal/report          New → Reporter: masking, terminal + JSON sinks
 ```
 
 **Dependencies (kept to a minimum)**

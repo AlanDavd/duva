@@ -4,8 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,71 +23,65 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	"duva/internal/contract"
+	"duva/internal/config"
 )
 
-type GRPCCall struct {
-	Method   string // pkg.Service/Method
-	Metadata map[string]string
-	Request  any // JSON-shaped, protojson field names
-}
-
-func (c *GRPCCall) Describe(address string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "grpc %s %s", address, c.Method)
-	for _, k := range sorted(c.Metadata) {
-		fmt.Fprintf(&b, "\n%s: %s", k, c.Metadata[k])
-	}
-	req, _ := json.Marshal(c.Request)
-	fmt.Fprintf(&b, "\n%s", req)
-	return b.String()
-}
-
-type GRPC struct {
-	Address  string
+type grpcProto struct {
+	address  string
 	conn     *grpc.ClientConn
 	resolver linker.Resolver
 	timeout  time.Duration
 }
 
-type GRPCOptions struct {
-	Address    string
-	TLS        bool
-	Timeout    time.Duration
-	ProtoPaths []string
-	ProtoFiles []string
-}
-
-// NewGRPC compiles the .proto files at runtime (no protoc) and creates a lazy
-// client connection; nothing is dialed until the first call.
-func NewGRPC(ctx context.Context, o GRPCOptions) (*GRPC, error) {
-	if len(o.ProtoFiles) == 0 {
-		return nil, fmt.Errorf("grpc.proto_files is empty")
+// newGRPC compiles the .proto files at runtime (no protoc) and creates a
+// lazy connection; nothing is dialed until the first call.
+func newGRPC(cfg *config.Config) (protocol, error) {
+	c := cfg.GRPC
+	if c.Address == "" {
+		return nil, errors.New("grpc tests found but grpc.address is not set in config")
+	}
+	if len(c.ProtoFiles) == 0 {
+		return nil, errors.New("grpc.proto_files is empty")
 	}
 	comp := protocompile.Compiler{
-		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{ImportPaths: o.ProtoPaths}),
+		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{ImportPaths: c.ProtoPaths}),
 	}
-	files, err := comp.Compile(ctx, o.ProtoFiles...)
+	files, err := comp.Compile(context.Background(), c.ProtoFiles...)
 	if err != nil {
 		return nil, fmt.Errorf("compiling protos: %w", err)
 	}
 	creds := insecure.NewCredentials()
-	if o.TLS {
+	if c.TLS {
 		creds = credentials.NewTLS(&tls.Config{})
 	}
-	conn, err := grpc.NewClient(o.Address, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(c.Address, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, err
 	}
-	return &GRPC{Address: o.Address, conn: conn, resolver: files.AsResolver(), timeout: o.Timeout}, nil
+	return &grpcProto{address: c.Address, conn: conn, resolver: files.AsResolver(), timeout: c.Timeout}, nil
 }
 
-func (g *GRPC) Close() error { return g.conn.Close() }
+func (p *grpcProto) close() error { return p.conn.Close() }
 
-// Method looks up a unary method by "pkg.Service/Method".
-func (g *GRPC) Method(name string) (protoreflect.MethodDescriptor, error) {
-	svc, m, _ := strings.Cut(name, "/")
-	d, err := g.resolver.FindDescriptorByName(protoreflect.FullName(svc))
+func (p *grpcProto) check(req Request) error {
+	if _, err := p.method(req.GRPC.Method); err != nil {
+		return err
+	}
+	if req.CursorTo != "" {
+		if _, _, err := cursorTarget(req.CursorTo, "request"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// method looks up a unary method by "package.Service/Method".
+func (p *grpcProto) method(name string) (protoreflect.MethodDescriptor, error) {
+	svc, m, ok := strings.Cut(name, "/")
+	if !ok || svc == "" || m == "" {
+		return nil, fmt.Errorf("grpc.method %q must be package.Service/Method", name)
+	}
+	d, err := p.resolver.FindDescriptorByName(protoreflect.FullName(svc))
 	if err != nil {
 		return nil, fmt.Errorf("service %q not found in proto files", svc)
 	}
@@ -102,35 +99,64 @@ func (g *GRPC) Method(name string) (protoreflect.MethodDescriptor, error) {
 	return md, nil
 }
 
-func (g *GRPC) Do(ctx context.Context, c *GRPCCall) (*Response, error) {
-	md, err := g.Method(c.Method)
-	if err != nil {
-		return nil, err
+func (p *grpcProto) call(req Request) Call {
+	r := *req.GRPC
+	r.Metadata, r.Message = cloneMap(r.Metadata), cloneJSON(r.Message)
+	md, _ := p.method(r.Method) // validated by check
+	return &grpcCall{p: p, md: md, req: r, cursorTo: req.CursorTo}
+}
+
+type grpcCall struct {
+	p        *grpcProto
+	md       protoreflect.MethodDescriptor
+	req      GRPCRequest
+	cursorTo string
+}
+
+func (c *grpcCall) SetCursor(token any) {
+	_, field, _ := strings.Cut(c.cursorTo, ".")
+	c.req.Message = setPath(c.req.Message, field, token)
+}
+
+func (c *grpcCall) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "grpc %s %s", c.p.address, c.req.Method)
+	for _, k := range slices.Sorted(maps.Keys(c.req.Metadata)) {
+		fmt.Fprintf(&b, "\n%s: %s", k, c.req.Metadata[k])
 	}
-	req := dynamicpb.NewMessage(md.Input())
-	if c.Request != nil {
-		b, err := json.Marshal(c.Request)
+	msg, _ := json.Marshal(c.req.Message)
+	fmt.Fprintf(&b, "\n%s", msg)
+	return b.String()
+}
+
+func (c *grpcCall) Send(ctx context.Context) (*Response, error) {
+	req := dynamicpb.NewMessage(c.md.Input())
+	if c.req.Message != nil {
+		b, err := json.Marshal(c.req.Message)
 		if err != nil {
 			return nil, err
 		}
-		if err := (protojson.UnmarshalOptions{Resolver: g.resolver}).Unmarshal(b, req); err != nil {
-			return nil, fmt.Errorf("encoding request as %s: %w", md.Input().FullName(), err)
+		if err := (protojson.UnmarshalOptions{Resolver: c.p.resolver}).Unmarshal(b, req); err != nil {
+			return nil, fmt.Errorf("encoding request as %s: %w", c.md.Input().FullName(), err)
 		}
 	}
-	for k, v := range c.Metadata {
+	for k, v := range c.req.Metadata {
 		ctx = metadata.AppendToOutgoingContext(ctx, k, v)
 	}
-	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	ctx, cancel := context.WithTimeout(ctx, c.p.timeout)
 	defer cancel()
 
-	resp := dynamicpb.NewMessage(md.Output())
+	resp := dynamicpb.NewMessage(c.md.Output())
 	var header, trailer metadata.MD
 	start := time.Now()
-	callErr := g.conn.Invoke(ctx, "/"+c.Method, req, resp, grpc.Header(&header), grpc.Trailer(&trailer))
+	callErr := c.p.conn.Invoke(ctx, "/"+c.req.Method, req, resp, grpc.Header(&header), grpc.Trailer(&trailer))
 	out := &Response{Duration: time.Since(start), Headers: http.Header{}}
 
 	st := status.Convert(callErr)
-	out.Code, out.Message = codeNames[uint32(st.Code())], st.Message()
+	if int(st.Code()) < len(codeNames) {
+		out.Code = codeNames[st.Code()]
+	}
+	out.Message = st.Message()
 	for _, m := range []metadata.MD{header, trailer} {
 		for k, vs := range m {
 			for _, v := range vs {
@@ -140,7 +166,7 @@ func (g *GRPC) Do(ctx context.Context, c *GRPCCall) (*Response, error) {
 	}
 	if callErr == nil {
 		// EmitUnpopulated: proto3 can't tell 0 from unset, so always show the field.
-		b, err := protojson.MarshalOptions{Resolver: g.resolver, EmitUnpopulated: true}.Marshal(resp)
+		b, err := protojson.MarshalOptions{Resolver: c.p.resolver, EmitUnpopulated: true}.Marshal(resp)
 		if err != nil {
 			return nil, err
 		}
@@ -148,11 +174,3 @@ func (g *GRPC) Do(ctx context.Context, c *GRPCCall) (*Response, error) {
 	}
 	return out, nil
 }
-
-var codeNames = func() map[uint32]string {
-	m := map[uint32]string{}
-	for name, c := range contract.CodeByName {
-		m[c] = name
-	}
-	return m
-}()

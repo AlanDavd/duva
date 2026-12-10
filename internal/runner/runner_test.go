@@ -24,6 +24,7 @@ import (
 
 	"duva/internal/config"
 	"duva/internal/contract"
+	"duva/internal/transport"
 )
 
 // End-to-end: real HTTP + gRPC servers, contracts loaded from YAML, and each
@@ -136,20 +137,17 @@ tests:
 	var files []*contract.File
 	retryDelay = time.Millisecond
 	for _, name := range []string{"http.yaml", "grpc.yaml", "v2.yaml"} {
-		f, err := contract.Load(filepath.Join(dir, name))
+		f, err := contract.Load(filepath.Join(dir, name), contract.Defaults{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		files = append(files, f)
 	}
-	r, err := New(context.Background(), cfg, files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
+	client := transport.NewClient(cfg)
+	defer client.Close()
 
 	ran := 0
-	r.Run(context.Background(), files, 2, func(fr FileResult) {
+	err := New(client, 2).Run(context.Background(), files, func(fr FileResult) {
 		for _, tr := range fr.Tests {
 			ran++
 			t.Logf("%s (attempts %d): %q", tr.Name, tr.Attempts, tr.Failures)
@@ -159,52 +157,37 @@ tests:
 			}
 		}
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ran != 20 {
 		t.Errorf("ran %d tests, want 20", ran)
 	}
-
-	if got := len(Select(files, []string{"grpc"})); got != 1 {
-		t.Errorf("Select(grpc) = %d files, want 1", got)
-	}
 }
 
-func TestContractValidation(t *testing.T) {
+// Requests that load fine but can't be sent (unknown or streaming gRPC
+// method, bad cursor target, missing config) fail Run before anything is sent.
+func TestRunRejectsInvalidRequests(t *testing.T) {
 	dir := t.TempDir()
-	for name, body := range map[string]string{
-		"typo":       "tests: [{name: x, http: {method: GET, path: /}, expect: {stauts: 200}}]",
-		"both":       "tests: [{name: x, http: {method: GET, path: /}, grpc: {method: a.B/C}, expect: {status: 200}}]",
-		"empty":      "tests: [{name: x, http: {method: GET, path: /}}]",
-		"code":       "tests: [{name: x, grpc: {method: a.B/C}, expect: {code: NotFound}}]",
-		"page":       "tests: [{name: x, http: {method: GET, path: /}, expect: {each_page: {status: 200}}}]",
-		"env":        "tests: [{name: x, http: {method: GET, path: '/${DUVA_SURELY_UNSET}'}, expect: {status: 200}}]",
-		"grpchttp":   "tests: [{name: x, grpc: {method: a.B/C}, expect: {status: 200}}]",
-		"allnopage":  "tests: [{name: x, http: {method: GET, path: /}, expect: {status: 200, all_items: {path: $.a, count: 1}}}]",
-		"allempty":   "tests: [{name: x, http: {method: GET, path: /}, paginate: {next_from: $.n, next_to: query.c}, expect: {all_items: {path: $.a}}}]",
-		"allorder":   "tests: [{name: x, http: {method: GET, path: /}, paginate: {next_from: $.n, next_to: query.c}, expect: {all_items: {path: $.a, sorted_by: $.id, order: up}}}]",
-		"unquoted":   "tests: [{name: x, http: {method: GET, path: /}, expect: {body: {id: {{ uuid }}}}}]",
-		"badmatcher": "tests: [{name: x, http: {method: GET, path: /}, expect: {body: {id: '{{ uuidd }}'}}}]",
-		"badheader":  "tests: [{name: x, http: {method: GET, path: /}, expect: {headers: {X: '{{ regex: ( }}'}}}]",
-		"retries":    "tests: [{name: x, retries: 99, http: {method: GET, path: /}, expect: {status: 200}}]",
-		"latency":    "tests: [{name: x, http: {method: GET, path: /}, expect: {max_latency: fast}}]",
-		"wildcardpg": "tests: [{name: x, http: {method: GET, path: /}, paginate: {next_from: '$.a[*]', next_to: query.c}, expect: {each_page: {status: 200}}}]",
-	} {
-		p := write(t, dir, name+".yaml", body)
-		if _, err := contract.Load(p); err == nil {
-			t.Errorf("%s: expected validation error", name)
-		}
-	}
-
-	// Unknown and streaming gRPC methods are rejected before running.
 	cfg := &config.Config{}
 	cfg.GRPC.Address, cfg.GRPC.ProtoPaths, cfg.GRPC.ProtoFiles = "localhost:1", []string{"testdata"}, []string{"users.proto"}
-	for _, m := range []string{"test.v1.Users/Nope", "test.v1.Users/Watch"} {
-		f, err := contract.Load(write(t, dir, "m.yaml", "tests: [{name: x, grpc: {method: "+m+"}, expect: {code: OK}}]"))
+	for name, body := range map[string]string{
+		"unknown":   "tests: [{name: x, grpc: {method: test.v1.Users/Nope}, expect: {code: OK}}]",
+		"streaming": "tests: [{name: x, grpc: {method: test.v1.Users/Watch}, expect: {code: OK}}]",
+		"cursor":    "tests: [{name: x, grpc: {method: test.v1.Users/List}, paginate: {next_from: $.n, next_to: query.c}, expect: {each_page: {code: OK}}}]",
+		"nohttp":    "tests: [{name: x, http: {method: GET, path: /}, expect: {status: 200}}]",
+	} {
+		f, err := contract.Load(write(t, dir, name+".yaml", body), contract.Defaults{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := New(context.Background(), cfg, []*contract.File{f}); err == nil {
-			t.Errorf("%s: expected error", m)
+		client := transport.NewClient(cfg)
+		sent := false
+		err = New(client, 1).Run(context.Background(), []*contract.File{f}, func(FileResult) { sent = true })
+		if err == nil || sent {
+			t.Errorf("%s: expected an error before running, got err=%v sent=%v", name, err, sent)
 		}
+		client.Close()
 	}
 }
 

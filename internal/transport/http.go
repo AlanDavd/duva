@@ -1,112 +1,132 @@
-// Package transport sends requests over a protocol and returns a protocol-neutral
-// Response. Matching and pagination only ever see Response.
 package transport
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
+	"duva/internal/config"
 	"duva/internal/match"
 )
 
-type Response struct {
-	Status   int         // HTTP status
-	Code     string      // gRPC code name, e.g. NOT_FOUND
-	Message  string      // gRPC status message
-	Headers  http.Header // HTTP headers, or gRPC header+trailer metadata
-	Body     any         // normalized JSON; raw string if not JSON; nil if empty
-	Duration time.Duration
+// maxBody caps how much of a response is read.
+// shortcut: 32MB cap, raise or stream if contracts need bigger payloads.
+const maxBody = 32 << 20
+
+type httpProto struct {
+	baseURL string
+	client  *http.Client
 }
 
-type HTTPCall struct {
-	Method, Path string
-	Query        map[string]string
-	Headers      map[string]string
-	Body         any // sent as JSON when HasBody
-	HasBody      bool
-	RawBody      *string
-}
-
-// Describe renders the request for failure output.
-func (c *HTTPCall) Describe(baseURL string) string {
-	u, _ := c.url(baseURL)
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s", c.Method, u)
-	for _, k := range sorted(c.Headers) {
-		fmt.Fprintf(&b, "\n%s: %s", k, c.Headers[k])
+func newHTTP(cfg *config.Config) (protocol, error) {
+	if cfg.HTTP.BaseURL == "" {
+		return nil, errors.New("http tests found but http.base_url is not set in config")
 	}
-	switch {
-	case c.HasBody:
-		body, _ := json.Marshal(c.Body)
-		fmt.Fprintf(&b, "\n%s", body)
-	case c.RawBody != nil:
-		fmt.Fprintf(&b, "\n%s", *c.RawBody)
-	}
-	return b.String()
+	return &httpProto{baseURL: cfg.HTTP.BaseURL, client: &http.Client{
+		Timeout: cfg.HTTP.Timeout,
+		// Redirects are part of the contract: assert the 3xx, don't follow it.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
 }
 
-func (c *HTTPCall) url(baseURL string) (string, error) {
-	u, err := url.Parse(strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(c.Path, "/"))
+func (p *httpProto) check(req Request) error {
+	if req.CursorTo != "" {
+		if _, _, err := cursorTarget(req.CursorTo, "query", "header", "body"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *httpProto) call(req Request) Call {
+	r := *req.HTTP
+	r.Query, r.Headers, r.Body = cloneMap(r.Query), cloneMap(r.Headers), cloneJSON(r.Body)
+	return &httpCall{p: p, req: r, cursorTo: req.CursorTo}
+}
+
+func (p *httpProto) close() error { return nil }
+
+type httpCall struct {
+	p        *httpProto
+	req      HTTPRequest
+	cursorTo string
+}
+
+func (c *httpCall) SetCursor(token any) {
+	kind, name, _ := cursorTarget(c.cursorTo, "query", "header", "body") // validated by check
+	switch kind {
+	case "query":
+		c.req.Query[name] = scalar(token)
+	case "header":
+		c.req.Headers[name] = scalar(token)
+	case "body":
+		c.req.Body, c.req.HasBody = setPath(c.req.Body, name, token), true
+	}
+}
+
+func (c *httpCall) url() (string, error) {
+	u, err := url.Parse(strings.TrimRight(c.p.baseURL, "/") + "/" + strings.TrimLeft(c.req.Path, "/"))
 	if err != nil {
 		return "", err
 	}
 	q := u.Query()
-	for k, v := range c.Query {
+	for k, v := range c.req.Query {
 		q.Set(k, v)
 	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
 
-type HTTP struct {
-	BaseURL string
-	client  *http.Client
+func (c *httpCall) String() string {
+	u, _ := c.url()
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s", c.req.Method, u)
+	for _, k := range slices.Sorted(maps.Keys(c.req.Headers)) {
+		fmt.Fprintf(&b, "\n%s: %s", k, c.req.Headers[k])
+	}
+	switch {
+	case c.req.HasBody:
+		body, _ := json.Marshal(c.req.Body)
+		fmt.Fprintf(&b, "\n%s", body)
+	case c.req.RawBody != nil:
+		fmt.Fprintf(&b, "\n%s", *c.req.RawBody)
+	}
+	return b.String()
 }
 
-func NewHTTP(baseURL string, timeout time.Duration) *HTTP {
-	return &HTTP{BaseURL: baseURL, client: &http.Client{
-		Timeout: timeout,
-		// Redirects are part of the contract: assert the 3xx, don't follow it.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
-}
-
-// maxBody caps how much of a response is read.
-// shortcut: 32MB cap, raise or stream if contracts need bigger payloads.
-const maxBody = 32 << 20
-
-func (h *HTTP) Do(ctx context.Context, c *HTTPCall) (*Response, error) {
-	u, err := c.url(h.BaseURL)
+func (c *httpCall) Send(ctx context.Context) (*Response, error) {
+	u, err := c.url()
 	if err != nil {
 		return nil, err
 	}
 	var body io.Reader
 	switch {
-	case c.HasBody:
-		b, err := json.Marshal(c.Body)
+	case c.req.HasBody:
+		b, err := json.Marshal(c.req.Body)
 		if err != nil {
 			return nil, err
 		}
 		body = bytes.NewReader(b)
-	case c.RawBody != nil:
-		body = strings.NewReader(*c.RawBody)
+	case c.req.RawBody != nil:
+		body = strings.NewReader(*c.req.RawBody)
 	}
-	req, err := http.NewRequestWithContext(ctx, c.Method, u, body)
+	req, err := http.NewRequestWithContext(ctx, c.req.Method, u, body)
 	if err != nil {
 		return nil, err
 	}
-	if c.HasBody {
+	if c.req.HasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	for k, v := range c.Headers {
+	for k, v := range c.req.Headers {
 		if strings.EqualFold(k, "Host") {
 			req.Host = v
 		}
@@ -114,7 +134,7 @@ func (h *HTTP) Do(ctx context.Context, c *HTTPCall) (*Response, error) {
 	}
 
 	start := time.Now()
-	resp, err := h.client.Do(req)
+	resp, err := c.p.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -136,17 +156,15 @@ func parseBody(raw []byte) any {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	if v, err := match.Decode(raw); err == nil {
+	if v, err := match.ParseJSON(raw); err == nil {
 		return v
 	}
 	return string(raw)
 }
 
-func sorted[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+func scalar(v any) string {
+	if s, ok := v.(string); ok {
+		return s
 	}
-	sort.Strings(keys)
-	return keys
+	return fmt.Sprint(v) // json.Number, bool
 }

@@ -5,18 +5,25 @@ import (
 	"testing"
 )
 
-func mustNorm(t *testing.T, v any) any {
+func mustBody(t *testing.T, expected any, ignore ...string) Body {
 	t.Helper()
-	n, err := Normalize(v)
+	b, err := CompileBody(expected, ignore)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return n
+	return b
 }
 
-func TestCompare(t *testing.T) {
-	actual := `{"id": 42, "price": 1.0, "name": "Ada", "extra": true, "tags": ["a","b"], "big": 9007199254740993}`
-	act, err := Decode([]byte(actual))
+func diffs(ds []Diff) []string {
+	var out []string
+	for _, d := range ds {
+		out = append(out, d.String())
+	}
+	return out
+}
+
+func TestBodyMatch(t *testing.T) {
+	act, err := ParseJSON([]byte(`{"id": 42, "price": 1.0, "name": "Ada", "extra": true, "tags": ["a","b"], "big": 9007199254740993}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,70 +46,76 @@ func TestCompare(t *testing.T) {
 		{"array length", map[string]any{"tags": []any{"a"}}, false, []string{"$.tags  expected 1 items, got 2"}},
 	}
 	for _, c := range cases {
-		var got []string
-		for _, d := range Compare(mustNorm(t, c.expected), act, c.strict) {
-			got = append(got, d.String())
-		}
-		if !reflect.DeepEqual(got, c.want) {
+		if got := diffs(mustBody(t, c.expected).Match(act, c.strict)); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
 		}
 	}
 }
 
+func TestIgnorePaths(t *testing.T) {
+	doc := `{"meta":{"rid":"x","v":1},"items":[{"id":1,"ts":"a"},{"id":2,"ts":"b"}]}`
+	act, _ := ParseJSON([]byte(doc))
+	cases := map[string]any{ // ignore path -> expected body that must then match strictly
+		"$.meta.rid":    map[string]any{"meta": map[string]any{"v": 1}, "items": []any{map[string]any{"id": 1, "ts": "a"}, map[string]any{"id": 2, "ts": "b"}}},
+		"$.items[*].ts": map[string]any{"meta": map[string]any{"rid": "x", "v": 1}, "items": []any{map[string]any{"id": 1}, map[string]any{"id": 2}}},
+		// index ignores drop that element on both sides
+		"$.items[0]": map[string]any{"meta": map[string]any{"rid": "x", "v": 1}, "items": []any{map[string]any{"id": 9}, map[string]any{"id": 2, "ts": "b"}}},
+		"$.items[*]": map[string]any{"meta": map[string]any{"rid": "x", "v": 1}, "items": []any{}},
+	}
+	for ignore, expected := range cases {
+		if d := mustBody(t, expected, ignore).Match(act, true); d != nil {
+			t.Errorf("ignore %s: %v", ignore, diffs(d))
+		}
+	}
+	if fresh, _ := ParseJSON([]byte(doc)); Show(act) != Show(fresh) { // Match must not mutate actual
+		t.Errorf("actual was modified: %s", Show(act))
+	}
+	for _, bad := range []string{"items", "$.", "$[x]", "$[1"} {
+		if _, err := CompileBody(1, []string{bad}); err == nil {
+			t.Errorf("ignore %q should fail", bad)
+		}
+	}
+}
+
+func TestParsePath(t *testing.T) {
+	doc, _ := ParseJSON([]byte(`{"items":[{"id":1},{"id":2}]}`))
+	p, err := ParsePath("$.items[1].id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := p.Get(doc); !ok || Show(v) != "2" || p.String() != "$.items[1].id" {
+		t.Errorf("get: %v %v", v, ok)
+	}
+	if _, err := ParsePath("$.items[*].id"); err == nil {
+		t.Error("wildcard should be rejected")
+	}
+}
+
 func TestMatchers(t *testing.T) {
-	act, _ := Decode([]byte(`{"id":"0b7e2a3c-9f4d-4c1e-8a2b-3d5e6f708192","n":3,"f":1.5,"ok":true,"at":"2026-12-09T10:00:00.123Z","email":"a@b.io","nul":null}`))
+	act, _ := ParseJSON([]byte(`{"id":"0b7e2a3c-9f4d-4c1e-8a2b-3d5e6f708192","n":3,"f":1.5,"ok":true,"at":"2026-12-09T10:00:00.123Z","email":"a@b.io","nul":null}`))
 	pass := map[string]any{
 		"id": "{{ uuid }}", "n": "{{int}}", "f": "{{ number }}", "ok": "{{ bool }}",
 		"at": "{{ datetime }}", "email": "{{ regex: ^[^@]+@[^@]+$ }}", "nul": "{{ any }}",
 	}
-	if d := Compare(mustNorm(t, pass), act, false); d != nil {
+	if d := mustBody(t, pass).Match(act, false); d != nil {
 		t.Errorf("expected pass, got %v", d)
 	}
 	fail := map[string]any{
 		"id": "{{ int }}", "f": "{{ int }}", "n": "{{ string }}", "ok": "{{ number }}",
 		"email": "{{ datetime }}", "at": "{{ regex: ^1999 }}", "nul": "{{ string }}", "missing": "{{ any }}",
 	}
-	if d := Compare(mustNorm(t, fail), act, false); len(d) != len(fail) {
+	if d := mustBody(t, fail).Match(act, false); len(d) != len(fail) {
 		t.Errorf("expected %d diffs, got %v", len(fail), d)
 	}
-	if err := ValidateMatchers(map[string]any{"a": []any{"{{ uuidd }}"}}); err == nil {
-		t.Error("unknown matcher should fail validation")
+	if _, err := CompileBody(map[string]any{"a": []any{"{{ uuidd }}"}}, nil); err == nil {
+		t.Error("unknown matcher should fail to compile")
 	}
-	if err := ValidateMatchers("{{ regex: ([ }}"); err == nil {
-		t.Error("bad regex should fail validation")
+	if _, err := CompileText("{{ regex: ([ }}"); err == nil {
+		t.Error("bad regex should fail to compile")
 	}
-	if !StringMatches("{{ regex: ^application/json }}", "application/json; charset=utf-8") || StringMatches("x", "y") {
-		t.Error("StringMatches")
-	}
-}
-
-func TestPathDeleteAndGet(t *testing.T) {
-	doc := func() any {
-		d, _ := Decode([]byte(`{"meta":{"rid":"x","v":1},"items":[{"id":1,"ts":"a"},{"id":2,"ts":"b"}]}`))
-		return d
-	}
-	for path, want := range map[string]string{
-		"$.meta.rid":    `{"items":[{"id":1,"ts":"a"},{"id":2,"ts":"b"}],"meta":{"v":1}}`,
-		"$.items[*].ts": `{"items":[{"id":1},{"id":2}],"meta":{"rid":"x","v":1}}`,
-		"$.items[0]":    `{"items":[{"id":2,"ts":"b"}],"meta":{"rid":"x","v":1}}`,
-		"$.items[*]":    `{"items":[],"meta":{"rid":"x","v":1}}`,
-		"$.does.not[3]": `{"items":[{"id":1,"ts":"a"},{"id":2,"ts":"b"}],"meta":{"rid":"x","v":1}}`,
-	} {
-		p, err := ParsePath(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := Show(p.Delete(doc())); got != want {
-			t.Errorf("delete %s: got %s want %s", path, got, want)
-		}
-	}
-	p, _ := ParsePath("$.items[1].id")
-	if v, ok := p.Get(doc()); !ok || Show(v) != "2" {
-		t.Errorf("get: %v %v", v, ok)
-	}
-	for _, bad := range []string{"items", "$.", "$[x]", "$[1"} {
-		if _, err := ParsePath(bad); err == nil {
-			t.Errorf("ParsePath(%q) should fail", bad)
-		}
+	re, _ := CompileText("{{ regex: ^application/json }}")
+	exact, _ := CompileText("x")
+	if !re.Match("application/json; charset=utf-8") || exact.Match("y") || !exact.Match("x") {
+		t.Error("Text.Match")
 	}
 }

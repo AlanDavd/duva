@@ -8,8 +8,9 @@ import (
 	"duva/internal/runner"
 )
 
-// JSON collects results and writes them as one document at the end of a run.
-type JSON struct {
+// jsonReport collects results and writes one document when the run finishes.
+type jsonReport struct {
+	path  string // "-" = stdout
 	files []jsonFile
 }
 
@@ -37,8 +38,7 @@ type jsonTest struct {
 	Request    string   `json:"request,omitempty"` // only on failure
 }
 
-// File records one file's results. f must already be masked.
-func (j *JSON) File(f runner.FileResult) {
+func (j *jsonReport) file(f runner.FileResult) {
 	jf := jsonFile{Path: f.Path, Tests: []jsonTest{}}
 	for _, tr := range f.Tests {
 		jt := jsonTest{
@@ -56,31 +56,21 @@ func (j *JSON) File(f runner.FileResult) {
 	j.files = append(j.files, jf)
 }
 
-// Write saves the report to path ("-" = stdout).
-func (j *JSON) Write(path string, elapsed time.Duration) error {
+func (j *jsonReport) finish(s Summary, elapsed time.Duration) error {
 	doc := jsonDoc{Files: j.files}
-	for _, f := range j.files {
-		for _, t := range f.Tests {
-			doc.Summary.Tests++
-			if t.Passed {
-				doc.Summary.Passed++
-			} else {
-				doc.Summary.Failed++
-			}
-		}
-	}
-	doc.Summary.DurationMS = elapsed.Milliseconds()
 	if doc.Files == nil {
 		doc.Files = []jsonFile{}
 	}
+	doc.Summary.Tests, doc.Summary.Passed, doc.Summary.Failed = s.Tests, s.Passed, s.Failed
+	doc.Summary.DurationMS = elapsed.Milliseconds()
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	if path == "-" {
+	if j.path == "-" {
 		_, err = os.Stdout.Write(b)
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	return os.WriteFile(j.path, b, 0o644)
 }

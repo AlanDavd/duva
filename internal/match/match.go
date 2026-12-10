@@ -1,4 +1,10 @@
-// Package match compares an expected JSON value against an actual one.
+// Package match decides whether actual JSON values satisfy expected ones.
+//
+// The interface is three compilers: CompileBody (a whole JSON value with
+// ignore paths and subset/strict rules), CompileText (one string, e.g. a
+// header) and ParsePath (a single-value JSONPath). Everything else
+// (canonical JSON, exact number comparison, {{ matchers }}, ignore-path
+// deletion) is implementation.
 package match
 
 import (
@@ -18,19 +24,57 @@ type Diff struct {
 
 func (d Diff) String() string { return d.Path + "  " + d.Msg }
 
-// Normalize returns a deep copy of v in canonical JSON form: map[string]any,
-// []any, string, bool, nil and json.Number. Both sides of a comparison go
-// through it so YAML ints and JSON floats compare by value.
-func Normalize(v any) (any, error) {
-	b, err := json.Marshal(v)
+// Body is a compiled expectation for a JSON value.
+type Body interface {
+	// Match reports how actual differs. Extra object keys in actual are
+	// allowed unless strict. Arrays always need the same length and order.
+	// actual is not modified.
+	Match(actual any, strict bool) []Diff
+}
+
+// CompileBody validates and compiles an expected value (any JSON-shaped Go
+// value, e.g. decoded YAML) and the JSONPaths to ignore on both sides.
+func CompileBody(expected any, ignore []string) (Body, error) {
+	exp, err := normalize(expected)
 	if err != nil {
 		return nil, err
 	}
-	return Decode(b)
+	if err := validateMatchers(exp); err != nil {
+		return nil, err
+	}
+	b := &body{expected: exp}
+	for _, s := range ignore {
+		p, err := parsePath(s)
+		if err != nil {
+			return nil, fmt.Errorf("ignore: %w", err)
+		}
+		b.ignore = append(b.ignore, p)
+	}
+	return b, nil
 }
 
-// Decode parses JSON keeping numbers as json.Number.
-func Decode(b []byte) (any, error) {
+type body struct {
+	expected any // canonical; never mutated
+	ignore   []path
+}
+
+func (b *body) Match(actual any, strict bool) []Diff {
+	exp, act := b.expected, actual
+	if len(b.ignore) > 0 {
+		// Ignore paths delete in place, so work on copies.
+		exp, act = clone(exp), clone(act)
+		for _, p := range b.ignore {
+			exp, act = p.delete(exp), p.delete(act)
+		}
+	}
+	var diffs []Diff
+	compare("$", exp, act, strict, &diffs)
+	return diffs
+}
+
+// ParseJSON decodes JSON into canonical form: map[string]any, []any, string,
+// bool, nil and json.Number (so big integers stay exact).
+func ParseJSON(b []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var out any
@@ -43,13 +87,45 @@ func Decode(b []byte) (any, error) {
 	return out, nil
 }
 
-// Compare reports how actual differs from expected. In subset mode extra
-// object keys in actual are allowed; in strict mode they are not. Arrays always
-// need the same length and order. Both values must be normalized.
-func Compare(expected, actual any, strict bool) []Diff {
-	var diffs []Diff
-	compare("$", expected, actual, strict, &diffs)
-	return diffs
+// Show renders a value as compact JSON, truncated for terminal output.
+func Show(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	if len(b) > 80 {
+		return string(b[:77]) + "..."
+	}
+	return string(b)
+}
+
+// normalize converts any JSON-shaped value (YAML ints, float64s, ...) into
+// canonical form via a JSON round trip.
+func normalize(v any) (any, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return ParseJSON(b)
+}
+
+// clone deep-copies a canonical value.
+func clone(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		m := make(map[string]any, len(x))
+		for k, e := range x {
+			m[k] = clone(e)
+		}
+		return m
+	case []any:
+		s := make([]any, len(x))
+		for i, e := range x {
+			s[i] = clone(e)
+		}
+		return s
+	}
+	return v
 }
 
 func compare(path string, exp, act any, strict bool, diffs *[]Diff) {
@@ -121,16 +197,4 @@ func sortedKeys(m map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-// Show renders a value as compact JSON, truncated for terminal output.
-func Show(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Sprint(v)
-	}
-	if len(b) > 80 {
-		return string(b[:77]) + "..."
-	}
-	return string(b)
 }

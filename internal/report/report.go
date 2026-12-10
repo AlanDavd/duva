@@ -1,8 +1,12 @@
-// Package report prints results for humans (Terminal) and machines (JSON).
+// Package report turns run results into output for humans and machines.
+//
+// The interface is New(Options) → Reporter. Secret masking, pass/fail
+// counting and fan-out to every output format happen inside, so no format
+// can forget to mask. Terminal and JSON are adapters behind the internal
+// sink seam; adding JUnit means adding a sink.
 package report
 
 import (
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -10,9 +14,70 @@ import (
 	"duva/internal/runner"
 )
 
-// Mask returns a copy of f with every value substituted from ${ENV} in that
-// file replaced by ***. Every reporter gets masked results.
-func Mask(f runner.FileResult) runner.FileResult {
+type Reporter interface {
+	// File records one file's results. Call it in file order.
+	File(runner.FileResult)
+	// Finish prints the summary and writes file-based reports.
+	Finish(elapsed time.Duration) (Summary, error)
+}
+
+type Summary struct {
+	Tests, Passed, Failed int
+}
+
+type Options struct {
+	Terminal io.Writer // human output
+	Color    bool      // ANSI colours on Terminal
+	JSONPath string    // also write a JSON report here; "-" = stdout; "" = none
+}
+
+func New(o Options) Reporter {
+	r := &reporter{sinks: []sink{&terminal{w: o.Terminal, color: o.Color}}}
+	if o.JSONPath != "" {
+		r.sinks = append(r.sinks, &jsonReport{path: o.JSONPath})
+	}
+	return r
+}
+
+// sink is the internal seam: one adapter per output format. Results reach
+// sinks already masked.
+type sink interface {
+	file(runner.FileResult)
+	finish(Summary, time.Duration) error
+}
+
+type reporter struct {
+	sinks   []sink
+	summary Summary
+}
+
+func (r *reporter) File(f runner.FileResult) {
+	f = mask(f)
+	for _, t := range f.Tests {
+		r.summary.Tests++
+		if len(t.Failures) == 0 {
+			r.summary.Passed++
+		} else {
+			r.summary.Failed++
+		}
+	}
+	for _, s := range r.sinks {
+		s.file(f)
+	}
+}
+
+func (r *reporter) Finish(elapsed time.Duration) (Summary, error) {
+	for _, s := range r.sinks {
+		if err := s.finish(r.summary, elapsed); err != nil {
+			return r.summary, err
+		}
+	}
+	return r.summary, nil
+}
+
+// mask returns a copy of f with every value substituted from ${ENV} in that
+// file replaced by ***. The input is not modified.
+func mask(f runner.FileResult) runner.FileResult {
 	var pairs []string
 	for _, s := range f.Secrets {
 		// shortcut: values under 4 chars aren't masked (masking "1" would mangle all output).
@@ -20,79 +85,20 @@ func Mask(f runner.FileResult) runner.FileResult {
 			pairs = append(pairs, s, "***")
 		}
 	}
-	if len(pairs) == 0 {
-		return f
-	}
-	mask := strings.NewReplacer(pairs...)
 	out := f
 	out.Secrets = nil
+	if len(pairs) == 0 {
+		return out
+	}
+	r := strings.NewReplacer(pairs...)
 	out.Tests = make([]runner.TestResult, len(f.Tests))
 	for i, tr := range f.Tests {
-		tr.Request = mask.Replace(tr.Request)
+		tr.Request = r.Replace(tr.Request)
 		tr.Failures = make([]string, len(f.Tests[i].Failures))
 		for j, msg := range f.Tests[i].Failures {
-			tr.Failures[j] = mask.Replace(msg)
+			tr.Failures[j] = r.Replace(msg)
 		}
 		out.Tests[i] = tr
 	}
 	return out
-}
-
-type Terminal struct {
-	W              io.Writer
-	Color          bool
-	Passed, Failed int
-}
-
-func (t *Terminal) paint(code, s string) string {
-	if !t.Color {
-		return s
-	}
-	return "\x1b[" + code + "m" + s + "\x1b[0m"
-}
-
-// File prints one file's results. f must already be masked.
-func (t *Terminal) File(f runner.FileResult) {
-	fmt.Fprintln(t.W, t.paint("1", f.Path))
-	for _, tr := range f.Tests {
-		took := tr.Duration.Round(time.Millisecond).String()
-		if tr.Duration < time.Millisecond {
-			took = "<1ms"
-		}
-		meta := t.paint("2", took)
-		if len(tr.Failures) == 0 {
-			t.Passed++
-			if tr.Attempts > 1 {
-				meta += " " + t.paint("33", fmt.Sprintf("(flaky: passed on attempt %d)", tr.Attempts))
-			}
-			fmt.Fprintf(t.W, "  %s %s  %s\n", t.paint("32", "✓"), tr.Name, meta)
-			continue
-		}
-		t.Failed++
-		if tr.Attempts > 1 {
-			meta += " " + t.paint("2", fmt.Sprintf("(%d attempts)", tr.Attempts))
-		}
-		fmt.Fprintf(t.W, "  %s %s  %s\n", t.paint("31", "✗"), tr.Name, meta)
-		for _, f := range tr.Failures {
-			fmt.Fprintln(t.W, indent(f, "      "))
-		}
-		if tr.Request != "" {
-			fmt.Fprintln(t.W, t.paint("2", "      request:"))
-			fmt.Fprintln(t.W, t.paint("2", indent(tr.Request, "        ")))
-		}
-	}
-}
-
-func (t *Terminal) Summary(elapsed time.Duration) {
-	failed := fmt.Sprintf("%d failed", t.Failed)
-	if t.Failed > 0 {
-		failed = t.paint("31", failed)
-	}
-	fmt.Fprintf(t.W, "\n%d tests, %s, %s  (%s)\n",
-		t.Passed+t.Failed, t.paint("32", fmt.Sprintf("%d passed", t.Passed)), failed,
-		elapsed.Round(10*time.Millisecond))
-}
-
-func indent(s, prefix string) string {
-	return prefix + strings.ReplaceAll(s, "\n", "\n"+prefix)
 }

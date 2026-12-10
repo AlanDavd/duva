@@ -67,22 +67,22 @@ func parseMatcher(s string) (matcher, error) {
 	return nil, fmt.Errorf("unknown matcher {{ %s }} (use any, string, bool, number, int, uuid, datetime, regex: ...)", spec)
 }
 
-// ValidateMatchers checks every matcher in an expected value so that typos
+// validateMatchers checks every matcher in an expected value so that typos
 // like {{ uuidd }} fail at load time instead of at run time.
-func ValidateMatchers(v any) error {
+func validateMatchers(v any) error {
 	switch x := v.(type) {
 	case string:
 		_, err := parseMatcher(x)
 		return err
 	case map[string]any:
 		for _, e := range x {
-			if err := ValidateMatchers(e); err != nil {
+			if err := validateMatchers(e); err != nil {
 				return err
 			}
 		}
 	case []any:
 		for _, e := range x {
-			if err := ValidateMatchers(e); err != nil {
+			if err := validateMatchers(e); err != nil {
 				return err
 			}
 		}
@@ -90,11 +90,28 @@ func ValidateMatchers(v any) error {
 	return nil
 }
 
-// StringMatches compares an expected string (exact or a matcher) to an actual
-// string. Used for headers and metadata.
-func StringMatches(expected, actual string) bool {
-	if m, _ := parseMatcher(expected); m != nil {
-		return m(actual)
-	}
-	return expected == actual
+// Text is a compiled expectation for one string, such as a header value:
+// an exact value or a {{ matcher }}.
+type Text interface {
+	Match(actual string) bool
+	String() string
 }
+
+func CompileText(expected string) (Text, error) {
+	m, err := parseMatcher(expected)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		m = func(v any) bool { return v == expected }
+	}
+	return text{expected, m}, nil
+}
+
+type text struct {
+	src string
+	m   matcher
+}
+
+func (t text) Match(actual string) bool { return t.m(actual) }
+func (t text) String() string           { return t.src }
