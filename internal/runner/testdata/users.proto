@@ -20,5 +20,7 @@ message ListResponse {
 service Users {
   rpc Get(User) returns (User);
   rpc List(ListRequest) returns (ListResponse);
-  rpc Watch(User) returns (stream User);
+  rpc Watch(User) returns (stream User);        // users 1..id; id 99 breaks after one message
+  rpc Join(stream User) returns (User);         // names joined with ","
+  rpc Echo(stream User) returns (stream User);  // "hi <name>" per message
 }

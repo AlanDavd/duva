@@ -8,11 +8,13 @@ requests and expected responses as YAML files, then run the same suite against t
 implementation and the new one. Any failure means the contract changed.
 
 - Single binary, no UI, no daemon. It exits `0` or `1`, so it drops into any CI.
-- HTTP and gRPC (unary). gRPC uses your `.proto` files directly, with no code generation.
+- HTTP and gRPC, including server, client and bidi streams. gRPC uses your `.proto` files,
+  descriptor sets or server reflection, with no code generation.
 - Assert status codes, headers, gRPC metadata, response bodies (subset or strict), JSON Schema,
   type/pattern matchers, latency budgets and pagination, including checks across all pages.
 - Retries for flaky environments and a JSON report for CI tooling.
-- Secrets come from environment variables and are masked in the output.
+- Secrets come from environment variables and are masked in the output. Named environments,
+  default headers and OAuth2 client credentials are built in.
 
 ## Install
 
@@ -45,6 +47,7 @@ duva init                      scaffold duva.yaml and contracts/example.yaml
 duva run [flags] [paths...]    run contracts (default: ./contracts)
 
   --config path        config file (default duva.yaml)
+  --env name           apply environments.<name> from the config (default $DUVA_ENV)
   --tags a,b           only run tests tagged with any of these
   --concurrency N      number of files run in parallel (default: number of CPUs)
   --report json:PATH   also write a JSON report (json:- = stdout; terminal output moves to stderr)
@@ -65,23 +68,53 @@ Duva doesn't expand `**` itself; let your shell do it, or pass a directory.
 http:
   base_url: ${API_URL}
   timeout: 10s
+  headers: { X-Client: duva }    # sent on every request; a test's own headers win
 
 grpc:
   address: ${GRPC_ADDR}          # host:port
   tls: false
   timeout: 10s
+  metadata: { x-client: duva }   # sent on every call; a test's own metadata wins
   proto_paths: [./proto]         # import roots, relative to duva.yaml
   proto_files: [users/v1/users.proto]
+  # descriptor_sets: [./gen/users.pb]   # instead of / as well as proto_files
+  # reflection: true                    # or ask the server; no .proto files at all
+
+auth:
+  oauth2:                        # optional: client-credentials token on every request
+    token_url: ${TOKEN_URL}
+    client_id: ${CLIENT_ID}
+    client_secret: ${CLIENT_SECRET}
+    scopes: [users.read]
 
 defaults:
   strict: false                  # subset matching unless a file or test says otherwise
   retries: 0                     # extra attempts for failing tests (a test can override with retries: N)
+
+environments:                    # duva run --env staging
+  staging:
+    http: { base_url: https://staging.example.com, headers: { X-Tenant: staging } }
 ```
 
 You only need the sections your tests use. `${VAR}` is replaced from the environment in
 `duva.yaml` and in contract files, and **an unset variable is an error**. Inside
 `{ ... }` inline maps, quote values that use it (`{ token: "${TOKEN}" }`), because YAML
 reads the `{` and `}` as syntax.
+
+**Environments.** `--env NAME` (or `DUVA_ENV=NAME`) deep-merges `environments.NAME` over the
+rest of the file: maps merge key by key, and any other value replaces. Only the chosen
+environment's `${VARS}` need to be set. This is a handy way to name the legacy and the
+migrated service: `duva run --env legacy`, then `duva run --env next`.
+
+**gRPC descriptors.** Use `.proto` files (compiled at startup, no `protoc` needed), descriptor
+sets (`protoc --include_imports --descriptor_set_out=users.pb` or `buf build -o users.pb`), or
+`reflection: true` to load them from the server's `grpc.reflection.v1` service.
+
+**OAuth2.** With `auth.oauth2`, Duva fetches one client-credentials token, sends it as
+`Authorization: Bearer …` on every HTTP request and gRPC call, and refreshes it before it
+expires. A test that sets its own `Authorization` header (or `authorization` metadata) is sent
+without the token, so you can still assert the 401 / `UNAUTHENTICATED` contract.
+`${VARS}` used in headers, metadata or OAuth2 credentials are masked (`***`) in output.
 
 ## Writing contracts
 
@@ -130,7 +163,7 @@ tests:
         error: { code: NOT_FOUND, message: user not found }
 ```
 
-### gRPC (unary)
+### gRPC
 
 ```yaml
 tests:
@@ -158,6 +191,28 @@ tests:
 
 gRPC responses are compared in proto JSON form: field names are lowerCamelCase
 (`nextPageToken`), 64-bit integers are strings, and fields with default values are always present.
+
+**Streaming.** For server-streaming and bidi methods, `body` is the **list** of messages
+received, in order (including any that arrived before an error status). For client-streaming
+and bidi methods, `request` is a list of messages. Everything else is the normal body
+matching, so you assert the sequence like any JSON array:
+
+```yaml
+  - name: WatchUsers replays the snapshot
+    grpc: { method: users.v1.UserService/WatchUsers, request: { since: "2026-01-01T00:00:00Z" } }
+    expect:
+      code: OK
+      body: [{ id: "1" }, { id: "2" }]   # exact length and order
+      ignore: ["$[*].updatedAt"]
+
+  - name: ImportUsers
+    grpc: { method: users.v1.UserService/ImportUsers, request: [{ name: Ada }, { name: Grace }] }
+    expect: { code: OK, body: { imported: 2 } }
+```
+
+Duva sends every request message, closes its side, then reads until the server ends the stream.
+Interleaved send/expect conversations aren't supported, and a stream that never ends fails at
+`grpc.timeout`.
 
 ### Pagination
 
@@ -276,8 +331,8 @@ change is intentional and your consumers have agreed to it.
 
 ## Example
 
-[`example/`](example/) has a users service written in Go plus its migration to Python,
-with a contract suite that passes against both. Break the Python version and watch Duva
+[`example/`](example/) has a users service (HTTP and gRPC, including a server stream)
+written in Go plus its migration to Python, with a contract suite that passes against both. Break the Python version and watch Duva
 catch it.
 
 ## Docs

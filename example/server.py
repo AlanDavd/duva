@@ -1,8 +1,9 @@
 """serv2: the users service migrated from Go (serv1) to Python.
 
-Standard library only. It must keep serv1's HTTP contract byte for byte where
-clients can see it: status codes, JSON shapes, error bodies, headers, pagination.
-Run duva against both to prove it.
+The HTTP side is standard library only. It must keep serv1's HTTP contract byte
+for byte where clients can see it: status codes, JSON shapes, error bodies,
+headers, pagination. The gRPC side (grpc_server.py) needs grpcio and starts only
+if it is installed. Run duva against both to prove it.
 """
 
 import json
@@ -171,6 +172,13 @@ class _Request:
 
 
 if __name__ == "__main__":
+    try:
+        import grpc_server
+    except ImportError as e:  # grpcio not installed: HTTP only
+        print(f"serv2: gRPC disabled ({e}); pip install -r requirements.txt to enable it")
+    else:
+        # Keep the reference: a gRPC server that is garbage-collected stops serving.
+        grpc_srv = grpc_server.serve(int(os.environ.get("GRPC_PORT", "9092")), users, lock, atoi)
     port = int(os.environ.get("PORT", "8082"))
-    print(f"serv2 (Python) listening on :{port}")
+    print(f"serv2 (Python) HTTP listening on :{port}")
     ThreadingHTTPServer(("", port), Handler).serve_forever()

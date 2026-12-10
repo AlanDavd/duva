@@ -1,0 +1,104 @@
+# gRPC contract for users.v1.UserService (proto/users/v1/users.proto).
+# Must pass against serv1 (Go) AND serv2 (Python).
+#
+# Responses are compared in proto JSON form: field names are lowerCamelCase
+# (createdAt, nextPageToken) and fields at their default value (false, 0, "")
+# are always present, so they can be asserted.
+tags: [users, grpc]
+
+tests:
+  - name: get user by id (exact shape)
+    tags: [smoke]
+    grpc:
+      method: users.v1.UserService/GetUser
+      request: { id: 1 }
+    expect:
+      code: OK
+      metadata: { x-api-version: "1" }
+      strict: true
+      body:
+        id: 1
+        name: Ada Lovelace
+        email: ada@example.com
+        role: admin
+        active: true
+        createdAt: "2024-01-10T09:00:00Z"
+
+  - name: inactive user still has active=false
+    grpc: { method: users.v1.UserService/GetUser, request: { id: 3 } }
+    expect:
+      code: OK
+      body: { id: 3, active: false }
+
+  - name: unknown user is NOT_FOUND
+    grpc: { method: users.v1.UserService/GetUser, request: { id: 999 } }
+    expect:
+      code: NOT_FOUND
+      message: user not found
+
+  - name: id 0 is INVALID_ARGUMENT
+    grpc: { method: users.v1.UserService/GetUser, request: {} }   # id omitted = 0 in proto3
+    expect:
+      code: INVALID_ARGUMENT
+      message: id must be positive
+
+  - name: first page
+    grpc: { method: users.v1.UserService/ListUsers, request: { pageSize: 2 } }
+    expect:
+      code: OK
+      body:
+        users: [{ id: 1, name: Ada Lovelace }, { id: 2, name: Grace Hopper }]
+        nextPageToken: "2"
+
+  - name: paginate through all users
+    grpc: { method: users.v1.UserService/ListUsers, request: { pageSize: 2 } }
+    paginate:
+      next_from: $.nextPageToken      # "" on the last page ends pagination
+      next_to: request.pageToken
+      max_pages: 20
+    expect:
+      each_page:
+        code: OK
+        max_items: { path: $.users, count: 2 }
+      last_page:
+        body: { nextPageToken: "" }
+      all_items:
+        path: $.users
+        count_from: $.total
+        unique_by: $.id
+        sorted_by: $.id
+
+  - name: page_size out of range
+    grpc: { method: users.v1.UserService/ListUsers, request: { pageSize: 51 } }
+    expect:
+      code: INVALID_ARGUMENT
+      message: page_size must be between 1 and 50
+
+  - name: bad page token
+    grpc: { method: users.v1.UserService/ListUsers, request: { pageToken: abc } }
+    expect:
+      code: INVALID_ARGUMENT
+      message: invalid page_token
+
+  # Server streaming: body is the list of messages, in the order received.
+  - name: stream admins
+    grpc: { method: users.v1.UserService/StreamUsers, request: { role: admin } }
+    expect:
+      code: OK
+      metadata: { x-api-version: "1" }
+      body: [{ id: 1, name: Ada Lovelace, role: admin }]
+
+  - name: stream viewers (whole messages, in order)
+    grpc: { method: users.v1.UserService/StreamUsers, request: { role: viewer } }
+    expect:
+      code: OK
+      strict: true
+      body:
+        - { id: 5, name: Linus Torvalds, email: linus@example.com, role: viewer, active: true, createdAt: "2024-05-30T16:45:00Z" }
+
+  - name: stream with an unknown role sends nothing
+    grpc: { method: users.v1.UserService/StreamUsers, request: { role: owner } }
+    expect:
+      code: INVALID_ARGUMENT
+      message: role must be admin, member or viewer
+      body: []

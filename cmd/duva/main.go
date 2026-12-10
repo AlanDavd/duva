@@ -36,6 +36,7 @@ Usage:
 
 Run flags:
   --config path        config file (default duva.yaml)
+  --env name           apply environments.<name> from the config (default $DUVA_ENV)
   --tags a,b           only tests tagged with any of these
   --concurrency N      files run in parallel (default NumCPU)
   --report json:PATH   also write a JSON report (PATH "-" = stdout; terminal output moves to stderr)
@@ -72,6 +73,7 @@ func main() {
 func run(args []string) (int, error) {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgPath := fl.String("config", "duva.yaml", "config file")
+	env := fl.String("env", os.Getenv("DUVA_ENV"), "environment name")
 	tags := fl.String("tags", "", "comma-separated tags")
 	concurrency := fl.Int("concurrency", runtime.NumCPU(), "files run in parallel")
 	reportFlag := fl.String("report", "", "json:PATH")
@@ -87,7 +89,7 @@ func run(args []string) (int, error) {
 		jsonPath = path
 	}
 
-	cfg, err := config.Load(*cfgPath)
+	cfg, err := config.Load(*cfgPath, *env)
 	if errors.Is(err, fs.ErrNotExist) {
 		return exitConfig, fmt.Errorf("%s not found (run `duva init` or pass --config)", *cfgPath)
 	}
@@ -121,7 +123,7 @@ func run(args []string) (int, error) {
 	if jsonPath == "-" {
 		termOut = os.Stderr // keep stdout clean for the JSON document
 	}
-	out := report.New(report.Options{Terminal: termOut, Color: useColor(termOut), JSONPath: jsonPath})
+	out := report.New(report.Options{Secrets: cfg.Secrets, Terminal: termOut, Color: useColor(termOut), JSONPath: jsonPath})
 	start := time.Now()
 	if err := runner.New(client, *concurrency).Run(ctx, files, out.File); err != nil {
 		return exitConfig, err
@@ -186,6 +188,11 @@ func useColor(f *os.File) bool {
 const exampleConfig = `http:
   base_url: ${API_URL}
   timeout: 10s
+  # headers: {X-Client: duva}        # sent on every request
+
+# environments:                      # duva run --env staging
+#   staging:
+#     http: {base_url: https://staging.example.com}
 
 # grpc:
 #   address: ${GRPC_ADDR}

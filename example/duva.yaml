@@ -1,6 +1,23 @@
 http:
-  base_url: ${API_URL}    # http://localhost:8081 (serv1, Go) or http://localhost:8082 (serv2, Python)
+  base_url: ${API_URL}    # or pick an environment below: duva run --env go
   timeout: 5s
+  headers:
+    User-Agent: duva-example   # sent on every request
+
+grpc:
+  address: ${GRPC_ADDR}
+  timeout: 5s
+  proto_paths: [./proto]                # import root, relative to this file
+  proto_files: [users/v1/users.proto]
+  # reflection: true                    # instead of proto_*: ask the server (serv1 supports it)
+
+environments:
+  go:                                   # legacy
+    http: {base_url: http://localhost:8081}
+    grpc: {address: localhost:9091}
+  python:                               # migration
+    http: {base_url: http://localhost:8082}
+    grpc: {address: localhost:9092}
 
 defaults:
   strict: false

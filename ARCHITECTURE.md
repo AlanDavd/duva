@@ -47,9 +47,9 @@ interface type with an unexported implementation behind a constructor.
 
 | Package | Interface (everything a caller sees) | Hidden behind it |
 |---------|--------------------------------------|------------------|
-| `config` | `Load(path) (*Config, error)`, `Decode(yaml, out)` | `${ENV}` expansion on the YAML tree, unknown-key rejection, defaults |
+| `config` | `Load(path, env) (*Config, error)`, `Decode(yaml, out)` | environment overlay, `${ENV}` expansion on the YAML tree, unknown-key rejection, defaults, which values are credentials |
 | `match` | `CompileBody(expected, ignore) (Body, error)` → `Body.Match(actual, strict) []Diff`; `CompileText(s) (Text, error)`; `ParsePath(s) (Path, error)`; `ParseJSON`, `Show` | canonical JSON, exact big-number comparison, `{{ matchers }}`, ignore-path deletion on copies, JSONPath parser |
-| `transport` | `NewClient(cfg) Client` → `Check(Request)`, `Call(Request) (Call, error)`, `Close()`; `Call.Send / SetCursor / String`; data types `Request`, `Response` | HTTP and gRPC adapters behind an internal `protocol` seam, lazy setup, `.proto` compilation, dynamic messages, cursor injection, request copying |
+| `transport` | `NewClient(cfg) Client` → `Check(Request)`, `Call(Request) (Call, error)`, `Close()`; `Call.Send / SetCursor / String`; data types `Request`, `Response` | HTTP and gRPC adapters behind an internal `protocol` seam, lazy setup, descriptor loading (`.proto`, descriptor sets, reflection), dynamic messages, every streaming kind, default headers, OAuth2 tokens, cursor injection, request copying |
 | `contract` | `LoadAll / Load(path, Defaults) → *File`, `Select(files, tags)`; `Test{Name, Tags, Retries, Request}`; `Test.Verifier() Verifier` → `Check(resp) (failures, next, more)` | YAML schema, every validation rule, strictness/retry precedence, assertion checks, pagination state, `all_items` |
 | `runner` | `New(client, concurrency) Runner` → `Run(ctx, files, onFile) error`; data types `FileResult`, `TestResult` | request pre-checks, worker pool, in-order streaming, retries with backoff, the send → verify → cursor loop |
 | `report` | `New(Options) Reporter` → `File(FileResult)`, `Finish(elapsed) (Summary, error)` | secret masking, counting, fan-out to terminal and JSON adapters behind an internal `sink` seam |
@@ -185,8 +185,8 @@ JSONPath is a deliberate subset: `$`, `.key`, `[N]`, `[*]`. `next_from` and
 
 `runner.Run` then calls `transport.Client.Check` on every selected request. That
 covers the checks that need config: `base_url` / `address` present for the
-protocols actually used, `.proto` files compile, every gRPC method exists and is
-unary, and `next_to` points somewhere this protocol supports. Protocols are set up
+protocols actually used, gRPC descriptors load (see §3.18), every gRPC method exists
+and the request fits its streaming kind, and `next_to` points somewhere this protocol supports. Protocols are set up
 lazily, on the first request that needs them, so an HTTP-only suite never needs
 gRPC config. A protocol-level problem (say, no `grpc.address`) is reported once,
 not once per test.
@@ -242,10 +242,11 @@ state, so retries start cleanly from page 1. Page failures are prefixed `page N:
 
 ### 3.10 gRPC transport details
 
-- `.proto` files are compiled at startup with `protocompile`; requests and
-  responses are `dynamicpb` messages. No generated code and no `protoc`.
+- Descriptors come from `.proto` files, descriptor sets or reflection (§3.18);
+  requests and responses are `dynamicpb` messages. No generated code and no `protoc`.
 - `grpc.NewClient` is lazy: an unreachable server shows up as an `UNAVAILABLE`
-  test failure, not a startup crash.
+  test failure, not a startup crash (except with `reflection: true`, which needs
+  the server during setup).
 - Header and trailer metadata are merged into `Response.Headers`.
 - Responses are rendered with `protojson` using `EmitUnpopulated: true`. Proto3
   can't distinguish `0` from unset, so always emitting the field makes
@@ -253,15 +254,66 @@ state, so retries start cleanly from page 1. Page failures are prefixed `page N:
 - **Gotcha, by protojson design:** `int64`/`uint64` fields are JSON *strings*
   (`id: "42"`), and field names are lowerCamelCase (`nextPageToken`). Write
   expectations in that form. Requests accept either naming style.
-- On a non-OK status the body is `nil`; assert `code` and `message` instead.
+- On a non-OK status a unary body is `nil`; assert `code` and `message` instead.
+  Streams keep the messages that arrived before the error (§3.17).
 
 ### 3.11 Secret masking
 
 Every value substituted from `${ENV}` in a **contract file** is replaced with
-`***` in that file's output (failure diffs and request dumps). Values from
-`duva.yaml` are not masked, because they're URLs and addresses you need for
-debugging. Values shorter than 4 characters are not masked, since masking `1`
-would mangle all output.
+`***` in that file's output (failure diffs and request dumps). From
+`duva.yaml`, only `${ENV}` values that end up in `http.headers`,
+`grpc.metadata` or `auth.oauth2` are masked (`Config.Secrets`, passed as
+`report.Options.Secrets`). URLs and addresses stay readable because you need
+them for debugging. Values shorter than 4 characters are not masked, since
+masking `1` would mangle all output. The OAuth2 token is added when the request
+is sent, so it never appears in the request dump.
+
+### 3.17 gRPC streaming (v3)
+
+Every call goes through `ClientConn.NewStream`; unary is the one-in, one-out
+case, so there is a single send/receive path:
+
+1. Encode every request message (`request` is a list for client-streaming and bidi methods).
+2. `SendMsg` each one, then `CloseSend`. If a send fails, the server ended the
+   call, and the status comes from the receive loop.
+3. `RecvMsg` until `io.EOF` (OK) or a status error.
+
+The result fits the existing `Response`: for server-streaming and bidi methods
+`Body` is the JSON list of messages received, so strict/subset matching,
+`ignore: $[*].x`, schema and `max_items: {path: $}` all work on the sequence.
+Nothing in `contract` or `runner` knows about streams. `Client.Check` rejects a
+request shape that doesn't fit the method kind (a list for a unary method, one
+message for a client stream) and `paginate` on a stream, before anything is sent.
+
+Not interleaved: bidi sends everything first. A conversation mode (send, expect,
+send…) would need a new assertion shape; add it when someone needs it.
+
+### 3.18 Descriptor sources (v3)
+
+`.proto` files (`protocompile`), descriptor sets (`FileDescriptorSet` files) and
+server reflection all produce `FileDescriptorProto`s. One function links them, in
+dependency order, into a `protoregistry.Files`, and `dynamicpb.NewTypes` over that
+registry is the protojson resolver. Imports missing from a set or a reflection
+response fall back to the well-known types compiled into the binary.
+Reflection (`grpc.reflection.v1`) lists the services, fetches the file for
+each one, then any dependencies the server didn't send. It runs once, inside the
+lazy gRPC setup, so the pre-check in `Runner.Run` is the only step that touches
+the network before tests start. A failure there is exit 2.
+
+### 3.19 Environments, default headers and OAuth2 (v3)
+
+- **Environments** are merged on the YAML node tree before `${ENV}` expansion:
+  `environments.NAME` is deep-merged over the top level (maps merge, anything
+  else replaces), and the `environments` key is dropped. So only the chosen
+  environment's variables must exist, and unknown keys inside it are still
+  rejected by the strict decode.
+- **Default headers/metadata** are merged into the `Call`'s private copy of
+  the request (case-insensitive, the test's value wins). They show up in
+  request dumps like any other header.
+- **OAuth2** is a `tokenSource` created in `NewClient` and shared by both
+  adapters. It holds a mutex across the fetch, so concurrent first calls wait for
+  a single token request. It refreshes 30s before `expires_in`, and a request that
+  already has `Authorization` skips it.
 
 ### 3.12 Matchers (v2)
 
@@ -331,8 +383,10 @@ Every test goes through a module's public interface. Nothing tests past it.
 | `contract/contract_test.go` `TestDefaultsTagsAndSelect` | `Load`, `Select`, `Verifier` | file/test tag merge, retry and strictness precedence, `Select` leaving its input unchanged |
 | `contract/contract_test.go` `TestVerifierPagination` | `Verifier.Check` | pagination with no network: cursor hand-off, last page, `all_items` count/duplicates, `max_pages`, fresh state per run |
 | `report/report_test.go` | `New`, `Reporter` | masking in terminal and JSON, input not modified, summary and JSON agree |
-| `runner/runner_test.go` `TestEndToEnd` | `runner.New` + real `transport.NewClient` | real `httptest` and gRPC servers (dynamic messages from `testdata/users.proto`): headers, schema, strict + ignore, POST, redirects, HTTP and gRPC pagination, matchers, latency, retries, `all_items`. Tests named `FAIL …` must fail. |
-| `runner/runner_test.go` `TestRunRejectsInvalidRequests` | `Runner.Run` | unknown/streaming gRPC methods, bad cursor target, missing protocol config: `Run` returns an error and sends nothing |
+| `runner/runner_test.go` `TestEndToEnd` | `runner.New` + real `transport.NewClient` | real `httptest` and gRPC servers (dynamic messages from `testdata/users.proto`): headers, schema, strict + ignore, POST, redirects, HTTP and gRPC pagination, matchers, latency, retries, `all_items`, server/client/bidi streams (including a stream that fails midway). The gRPC contracts run three times: from `.proto` files, from a descriptor set, and over server reflection. Tests named `FAIL …` must fail. |
+| `runner/runner_test.go` `TestRunRejectsInvalidRequests` | `Runner.Run` | unknown gRPC method, request shape vs stream kind, paginating a stream, bad cursor target, missing protocol config: `Run` returns an error and sends nothing |
+| `transport/transport_test.go` | `NewClient`, `Call.Send` | OAuth2: one token for 8 concurrent calls, Basic client auth and scopes, a test's own `Authorization` wins, token errors fail the call; default headers merge under test headers |
+| `config/config_test.go` | `Load(path, env)` | environment deep-merge, unset vars in other environments ignored, unknown environment, credential-only `Secrets` |
 
 Run with `go test -race ./...`.
 
@@ -346,10 +400,13 @@ Run with `go test -race ./...`.
 | One shared gRPC connection | per-file connections if multiplexing becomes a bottleneck |
 | Secrets < 4 chars are not masked | — |
 | Pagination stops at the first failing page | report all pages if users ask |
+| Streams aren't interleaved: all requests are sent, then all responses read | add a conversation mode if bidi contracts need it |
+| A server stream that never ends runs until `grpc.timeout` | add a `max_messages` stop if long-lived watch streams need testing |
+| Reflection uses `grpc.reflection.v1` only | fall back to `v1alpha` for old servers |
+| OAuth2 sends client credentials with HTTP Basic only | add `client_secret_post` if a provider rejects Basic |
 | Retry backoff is fixed (0.5s × attempt) | add `retry_delay` to config if environments need tuning |
 | No escape for a literal `{{ x }}` string in `body` | add `\{{` escaping when someone needs it |
 | `all_items` holds every item in memory | fine for contract-sized lists; stream counts if suites page through millions |
 
-For features planned after v1 (latency budgets, error schema, JUnit/JSON reports,
-streaming, more protocols), see the roadmap in [DUVA.md](DUVA.md#10-roadmap).
+For planned features (more protocols, value capture, live diff), see the roadmap in [DUVA.md](DUVA.md#10-roadmap).
 Each new protocol plugs in at the `transport.Response` seam (§3.1).

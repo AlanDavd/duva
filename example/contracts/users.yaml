@@ -1,5 +1,5 @@
 # Contract for the users service. Must pass against serv1 (Go) AND serv2 (Python).
-tags: [users]
+tags: [users, http]
 
 tests:
   - name: health check

@@ -40,7 +40,7 @@ type HTTPRequest struct {
 type GRPCRequest struct {
 	Method   string // package.Service/Method
 	Metadata map[string]string
-	Message  any // JSON-shaped, protojson field names; nil = empty message
+	Message  any // JSON-shaped, protojson field names; nil = empty message; a list for client-streaming methods
 }
 
 // Response is what every protocol returns.
@@ -49,14 +49,15 @@ type Response struct {
 	Code     string      // gRPC code name, e.g. NOT_FOUND
 	Message  string      // gRPC status message
 	Headers  http.Header // HTTP headers, or gRPC header+trailer metadata
-	Body     any         // canonical JSON; a string if the body isn't JSON; nil if empty
+	Body     any         // canonical JSON; a string if the body isn't JSON; nil if empty; the list of messages for gRPC server streams
 	Duration time.Duration
 }
 
 // Client sends requests. It is safe for concurrent use.
 type Client interface {
-	// Check validates a request without touching the network: the protocol
-	// is configured, the gRPC method exists and is unary, CursorTo is valid.
+	// Check validates a request: the protocol is configured, the gRPC method
+	// exists and the request fits its streaming kind, CursorTo is valid. Only
+	// gRPC reflection touches the network, once, on the first gRPC request.
 	Check(req Request) error
 	// Call prepares a request for sending. The Call owns a private copy, so
 	// SetCursor never changes req.
@@ -76,9 +77,10 @@ type Call interface {
 // NewClient returns a Client for the protocols configured in cfg. Nothing is
 // compiled or dialed until a request needs it.
 func NewClient(cfg *config.Config) Client {
+	auth := newTokenSource(cfg) // shared: one token for both protocols
 	return &client{
-		http: lazy{init: func() (protocol, error) { return newHTTP(cfg) }},
-		grpc: lazy{init: func() (protocol, error) { return newGRPC(cfg) }},
+		http: lazy{init: func() (protocol, error) { return newHTTP(cfg, auth) }},
+		grpc: lazy{init: func() (protocol, error) { return newGRPC(cfg, auth) }},
 	}
 }
 

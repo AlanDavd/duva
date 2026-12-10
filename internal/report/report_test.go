@@ -19,12 +19,12 @@ func TestReporter(t *testing.T) {
 		Secrets: []string{"s3cr3t-token", "1"},
 		Tests: []runner.TestResult{
 			{Name: "ok", Attempts: 1},
-			{Name: "bad", Attempts: 2, Failures: []string{"got s3cr3t-token"}, Request: "GET /\nAuthorization: Bearer s3cr3t-token"},
+			{Name: "bad", Attempts: 2, Failures: []string{"got s3cr3t-token", "cfg-secret-value"}, Request: "GET /\nAuthorization: Bearer s3cr3t-token"},
 		},
 	}
 	var term bytes.Buffer
 	path := filepath.Join(t.TempDir(), "r.json")
-	r := New(Options{Terminal: &term, JSONPath: path})
+	r := New(Options{Secrets: []string{"cfg-secret-value"}, Terminal: &term, JSONPath: path})
 	r.File(in)
 	sum, err := r.Finish(0)
 	if err != nil {
@@ -34,7 +34,7 @@ func TestReporter(t *testing.T) {
 	if sum != (Summary{Tests: 2, Passed: 1, Failed: 1}) {
 		t.Errorf("summary = %+v", sum)
 	}
-	if strings.Contains(term.String(), "s3cr3t") || !strings.Contains(term.String(), "Bearer ***") ||
+	if strings.Contains(term.String(), "s3cr3t") || strings.Contains(term.String(), "cfg-secret") || !strings.Contains(term.String(), "Bearer ***") ||
 		!strings.Contains(term.String(), "(2 attempts)") {
 		t.Errorf("terminal output:\n%s", term.String())
 	}
@@ -43,7 +43,7 @@ func TestReporter(t *testing.T) {
 	}
 
 	b, _ := os.ReadFile(path)
-	if bytes.Contains(b, []byte("s3cr3t")) {
+	if bytes.Contains(b, []byte("s3cr3t")) || bytes.Contains(b, []byte("cfg-secret")) {
 		t.Errorf("JSON leaks a secret: %s", b)
 	}
 	var doc jsonDoc

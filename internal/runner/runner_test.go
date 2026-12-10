@@ -3,7 +3,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +20,13 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/reflection"
+	rpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"duva/internal/config"
@@ -127,16 +134,55 @@ tests:
     expect:
       each_page: {code: OK, max_items: {path: $.users, count: 1}}
       last_page: {body: {users: [{name: Grace}]}}
+  - name: server stream is a list of messages
+    grpc: {method: test.v1.Users/Watch, request: {id: 2}}
+    expect: {code: OK, body: [{id: "1", name: user1}, {id: "2", name: user2}]}
+  - name: server stream that fails keeps what arrived
+    grpc: {method: test.v1.Users/Watch, request: {id: 99}}
+    expect: {code: UNAVAILABLE, message: stream broke, body: [{name: user1}], max_items: {path: $, count: 1}}
+  - name: FAIL server stream sequence differs
+    grpc: {method: test.v1.Users/Watch, request: {id: 3}}
+    expect: {code: OK, body: [{id: "1"}, {id: "2"}]}
+  - name: client stream
+    grpc: {method: test.v1.Users/Join, request: [{name: a}, {name: b}, {name: c}]}
+    expect: {code: OK, body: {name: "a,b,c"}}
+  - name: bidi stream
+    grpc: {method: test.v1.Users/Echo, request: [{name: a}, {name: b}]}
+    expect: {code: OK, strict: true, body: [{name: hi a}, {name: hi b}], ignore: ["$[*].id", "$[*].age"]}
+  - name: empty server stream
+    grpc: {method: test.v1.Users/Watch, request: {id: 0}}
+    expect: {code: OK, body: []}
 `)
 
 	cfg := &config.Config{}
 	cfg.HTTP.BaseURL, cfg.HTTP.Timeout = httpURL, 5e9
 	cfg.GRPC.Address, cfg.GRPC.Timeout = grpcAddr, 5e9
 	cfg.GRPC.ProtoPaths, cfg.GRPC.ProtoFiles = []string{"testdata"}, []string{"users.proto"}
-
-	var files []*contract.File
 	retryDelay = time.Millisecond
-	for _, name := range []string{"http.yaml", "grpc.yaml", "v2.yaml"} {
+	if ran := runAll(t, cfg, dir, "http.yaml", "grpc.yaml", "v2.yaml"); ran != 26 {
+		t.Errorf("ran %d tests, want 26", ran)
+	}
+
+	// The same gRPC contracts with descriptors from a descriptor set and
+	// from server reflection.
+	sets := *cfg
+	sets.GRPC.ProtoFiles, sets.GRPC.DescriptorSets = nil, []string{descriptorSet(t, dir)}
+	refl := *cfg
+	refl.GRPC.ProtoFiles, refl.GRPC.Reflection = nil, true
+	for name, c := range map[string]*config.Config{"descriptor set": &sets, "reflection": &refl} {
+		t.Run(name, func(t *testing.T) {
+			if ran := runAll(t, c, dir, "grpc.yaml"); ran != 9 {
+				t.Errorf("ran %d tests, want 9", ran)
+			}
+		})
+	}
+}
+
+// runAll runs the named contract files and checks each test's outcome.
+func runAll(t *testing.T, cfg *config.Config, dir string, names ...string) int {
+	t.Helper()
+	var files []*contract.File
+	for _, name := range names {
 		f, err := contract.Load(filepath.Join(dir, name), contract.Defaults{})
 		if err != nil {
 			t.Fatal(err)
@@ -160,22 +206,38 @@ tests:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ran != 20 {
-		t.Errorf("ran %d tests, want 20", ran)
-	}
+	return ran
 }
 
-// Requests that load fine but can't be sent (unknown or streaming gRPC
-// method, bad cursor target, missing config) fail Run before anything is sent.
+// descriptorSet writes testdata/users.proto as a FileDescriptorSet, like
+// `protoc --include_imports --descriptor_set_out`.
+func descriptorSet(t *testing.T, dir string) string {
+	files, err := (&protocompile.Compiler{Resolver: &protocompile.SourceResolver{ImportPaths: []string{"testdata"}}}).
+		Compile(context.Background(), "users.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{protodesc.ToFileDescriptorProto(files[0])}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return write(t, dir, "users.pb", string(b))
+}
+
+// Requests that load fine but can't be sent (unknown gRPC method, request
+// shape that doesn't fit the streaming kind, paginating a stream, bad cursor
+// target, missing config) fail Run before anything is sent.
 func TestRunRejectsInvalidRequests(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{}
 	cfg.GRPC.Address, cfg.GRPC.ProtoPaths, cfg.GRPC.ProtoFiles = "localhost:1", []string{"testdata"}, []string{"users.proto"}
 	for name, body := range map[string]string{
-		"unknown":   "tests: [{name: x, grpc: {method: test.v1.Users/Nope}, expect: {code: OK}}]",
-		"streaming": "tests: [{name: x, grpc: {method: test.v1.Users/Watch}, expect: {code: OK}}]",
-		"cursor":    "tests: [{name: x, grpc: {method: test.v1.Users/List}, paginate: {next_from: $.n, next_to: query.c}, expect: {each_page: {code: OK}}}]",
-		"nohttp":    "tests: [{name: x, http: {method: GET, path: /}, expect: {status: 200}}]",
+		"unknown":     "tests: [{name: x, grpc: {method: test.v1.Users/Nope}, expect: {code: OK}}]",
+		"stream+page": "tests: [{name: x, grpc: {method: test.v1.Users/Watch}, paginate: {next_from: $.n, next_to: request.c}, expect: {each_page: {code: OK}}}]",
+		"list2unary":  "tests: [{name: x, grpc: {method: test.v1.Users/Get, request: [{id: 1}]}, expect: {code: OK}}]",
+		"one2client":  "tests: [{name: x, grpc: {method: test.v1.Users/Join, request: {name: a}}, expect: {code: OK}}]",
+		"cursor":      "tests: [{name: x, grpc: {method: test.v1.Users/List}, paginate: {next_from: $.n, next_to: query.c}, expect: {each_page: {code: OK}}}]",
+		"nohttp":      "tests: [{name: x, http: {method: GET, path: /}, expect: {status: 200}}]",
 	} {
 		f, err := contract.Load(write(t, dir, name+".yaml", body), contract.Defaults{})
 		if err != nil {
@@ -270,15 +332,57 @@ func startGRPC(t *testing.T) string {
 	svc := files[0].Services().ByName("Users")
 	user := files[0].Messages().ByName("User")
 
+	userName := func(name string) *dynamicpb.Message {
+		u := dynamicpb.NewMessage(user)
+		u.Set(user.Fields().ByName("name"), protoreflect.ValueOfString(name))
+		return u
+	}
 	handler := func(_ any, stream grpc.ServerStream) error {
 		full, _ := grpc.MethodFromServerStream(stream)
 		md := svc.Methods().ByName(protoreflect.Name(full[strings.LastIndex(full, "/")+1:]))
+		if md.IsStreamingClient() {
+			var names []string
+			for {
+				req := dynamicpb.NewMessage(user)
+				err := stream.RecvMsg(req)
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				name := req.Get(user.Fields().ByName("name")).String()
+				names = append(names, name)
+				if md.Name() == "Echo" {
+					if err := stream.SendMsg(userName("hi " + name)); err != nil {
+						return err
+					}
+				}
+			}
+			if md.Name() == "Join" {
+				return stream.SendMsg(userName(strings.Join(names, ",")))
+			}
+			return nil
+		}
 		req := dynamicpb.NewMessage(md.Input())
 		if err := stream.RecvMsg(req); err != nil {
 			return err
 		}
 		resp := dynamicpb.NewMessage(md.Output())
 		switch md.Name() {
+		case "Watch":
+			n := req.Get(user.Fields().ByName("id")).Int()
+			for i := int64(1); i <= n; i++ {
+				u := userName(fmt.Sprint("user", i))
+				u.Set(user.Fields().ByName("id"), protoreflect.ValueOfInt64(i))
+				if err := stream.SendMsg(u); err != nil {
+					return err
+				}
+				if n == 99 {
+					return status.Error(codes.Unavailable, "stream broke")
+				}
+			}
+			return nil
 		case "Get":
 			if req.Get(user.Fields().ByName("id")).Int() == 0 {
 				return status.Error(codes.NotFound, "user not found")
@@ -305,7 +409,23 @@ func startGRPC(t *testing.T) string {
 		t.Fatal(err)
 	}
 	srv := grpc.NewServer(grpc.UnknownServiceHandler(handler))
+	rpb.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           services{svc.FullName(): {}},
+		DescriptorResolver: files.AsResolver(),
+	}))
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 	return lis.Addr().String()
+}
+
+// services lists the dynamic service for reflection (the unknown-service
+// handler doesn't register it with the server).
+type services map[protoreflect.FullName]struct{}
+
+func (s services) GetServiceInfo() map[string]grpc.ServiceInfo {
+	out := map[string]grpc.ServiceInfo{}
+	for name := range s {
+		out[string(name)] = grpc.ServiceInfo{}
+	}
+	return out
 }

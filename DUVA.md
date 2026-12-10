@@ -9,7 +9,7 @@ When a service is upgraded or rewritten (for example, Python to Go or a monolith
 - A **CLI tool** written in **Go** and shipped as a single static binary. There is no UI and no daemon.
 - Contracts are **hand-written YAML files**. Each one declares an input request and its expected output.
 - Duva sends the requests to a target service, checks the responses against the expectations, and **exits 0 or 1**. That is all it needs to fit into any CI pipeline.
-- It is protocol-agnostic by design. **v1 supports HTTP and gRPC (unary)**, and other protocols come later (see §10).
+- It is protocol-agnostic by design. **It supports HTTP and gRPC (unary and streaming)**, and other protocols come later (see §10).
 
 ### Non-goals (v1)
 - **Seeding or cleaning test data.** The user prepares state before running Duva, using fixtures, migrations or scripts.
@@ -22,6 +22,7 @@ When a service is upgraded or rewritten (for example, Python to Go or a monolith
 duva init                         # scaffold duva.yaml + contracts/example.yaml
 duva run [paths/globs...]         # run contracts (default: ./contracts/**/*.yaml)
     --config duva.yaml            # config file path
+    --env staging                 # apply environments.staging from the config (default: $DUVA_ENV)
     --tags users,billing          # only run tests that have any of these tags
     --concurrency 4               # number of files run in parallel (default: NumCPU)
     --report json:out.json        # also write a JSON report ("json:-" = stdout)
@@ -32,7 +33,7 @@ duva run [paths/globs...]         # run contracts (default: ./contracts/**/*.yam
 |------|---------|
 | 0 | All tests passed |
 | 1 | One or more tests failed |
-| 2 | Config or contract file error (bad YAML, unknown field, missing env var, unparseable .proto) |
+| 2 | Config or contract file error (bad YAML, unknown field, missing env var, unknown environment, unparseable .proto, reflection failure) |
 
 ## 4. Configuration: `duva.yaml`
 
@@ -40,24 +41,60 @@ duva run [paths/globs...]         # run contracts (default: ./contracts/**/*.yam
 http:
   base_url: ${API_URL}            # env var substitution, so secrets stay in CI
   timeout: 10s
+  headers:                        # sent on every request; a test's own headers win
+    X-Client: duva
 
 grpc:
   address: ${GRPC_ADDR}           # host:port
   tls: false
+  metadata:                       # sent on every call; a test's own metadata wins
+    x-client: duva
+  # Where method descriptors come from: any mix of the first two, or reflection alone.
   proto_paths:                    # directories searched for imports
     - ./proto
   proto_files:
     - users/v1/users.proto
+  descriptor_sets:                # protoc --include_imports --descriptor_set_out, or buf build -o
+    - ./gen/users.pb
+  # reflection: true              # ask the server (grpc.reflection.v1); no .proto files needed
+
+auth:
+  oauth2:                         # client-credentials grant; token sent as Authorization: Bearer
+    token_url: ${TOKEN_URL}
+    client_id: ${CLIENT_ID}
+    client_secret: ${CLIENT_SECRET}
+    scopes: [users.read]
+    audience: https://api.example.com   # optional (Auth0 and similar)
 
 defaults:
   strict: false                   # subset matching by default (see §6.1)
   retries: 0                      # extra attempts for a failing test (see §6.7)
+
+environments:                     # duva run --env staging
+  staging:
+    http:
+      base_url: https://staging.example.com
+      headers: {X-Tenant: staging}
+  legacy:
+    http: {base_url: https://legacy.internal}
+    auth: {oauth2: {token_url: https://legacy-idp/token, client_id: duva, client_secret: "${LEGACY_SECRET}"}}
 ```
 
 **Environment variables**
 - `${VAR}` is substituted anywhere in `duva.yaml` and in contract files.
 - A referenced variable that is not set is a **hard error** (exit 2). Duva never silently sends an empty token.
-- Switching between legacy and new implementations is done through env vars: `API_URL=https://legacy... duva run`, then `API_URL=https://new... duva run`.
+- Switching between legacy and new implementations is done through env vars (`API_URL=https://legacy... duva run`, then `API_URL=https://new... duva run`) or named environments.
+
+**Named environments**
+- `--env NAME` (or `DUVA_ENV`) deep-merges `environments.NAME` over the top level before anything else: maps merge key by key, and any other value replaces.
+- Only the chosen environment's `${VARS}` must be set. An unknown name is an error (exit 2) that lists the defined ones.
+- Without `--env`, the `environments` block is ignored.
+
+**Default headers and authentication**
+- `http.headers` and `grpc.metadata` are added to every request. If a test sets the same key (case-insensitive), the test's value wins.
+- With `auth.oauth2`, Duva fetches one client-credentials token (HTTP Basic client auth), shares it across both protocols and all files, and refreshes it 30s before `expires_in`. A test that sets its own `Authorization` header or `authorization` metadata is sent without the token, which is how you test unauthenticated or wrong-token behaviour.
+- If the token request fails, the test fails with the provider's status and response.
+- `${ENV}` values used in headers, metadata or OAuth2 credentials are masked in output. URLs and addresses stay readable.
 
 ## 5. Contract files
 
@@ -123,7 +160,7 @@ tests:
 
 Request bodies are written as YAML and sent as JSON. For other content types, use `raw_body: "..."` and set `Content-Type` yourself.
 
-### 5.2 gRPC test (unary)
+### 5.2 gRPC test
 
 ```yaml
 # contracts/users_grpc.yaml
@@ -157,8 +194,37 @@ tests:
       message: user not found                # gRPC status message, exact match
 ```
 
-- Messages are encoded and decoded at runtime from the `.proto` files in `duva.yaml`. There is no code generation.
+- Messages are encoded and decoded at runtime from the descriptors in `duva.yaml` (`.proto` files, descriptor sets or server reflection). There is no code generation.
 - `body` and `schema` are compared against the **protojson** form of the response, so the matching rules are the same as for HTTP.
+
+**Streaming.** Every method kind works. The stream's messages become a plain JSON list, so all the usual assertions apply to the sequence:
+
+| Method kind | `request` | `body` is |
+|-------------|-----------|-----------|
+| unary | one message | the response message (`null` on error) |
+| server streaming | one message | the list of messages received, in order, including those sent before an error status |
+| client streaming | a list of messages | the response message |
+| bidirectional | a list of messages | the list of messages received |
+
+```yaml
+  - name: WatchUsers sends the snapshot, then ends
+    grpc:
+      method: users.v1.UserService/WatchUsers
+      request: {since: "2026-01-01T00:00:00Z"}
+    expect:
+      code: OK
+      body: [{id: "1"}, {id: "2"}]      # exact length and order
+      ignore: ["$[*].updatedAt"]
+  - name: ImportUsers counts what it got
+    grpc:
+      method: users.v1.UserService/ImportUsers
+      request: [{name: Ada}, {name: Grace}]
+    expect: {code: OK, body: {imported: 2}}
+```
+
+- Client and bidi calls send every request message, close the send side, then read until the server ends the stream. Interleaved "send one, expect one" conversations are not supported.
+- A server stream that never ends fails at `grpc.timeout` with `DEADLINE_EXCEEDED`.
+- `paginate` only works with unary methods.
 
 ### 5.3 Pagination (per-page assertions)
 
@@ -299,7 +365,7 @@ cmd/duva/main.go         CLI: subcommand dispatch with stdlib flag (no framework
 internal/config          duva.yaml loading + ${VAR} expansion
 internal/contract        Load → Test{Request} + Verifier: parsing, validation, every assertion
 internal/match           CompileBody/CompileText/ParsePath: subset/strict compare, matchers, JSONPath
-internal/transport       NewClient → Client/Call: HTTP + gRPC adapters → one Response shape
+internal/transport       NewClient → Client/Call: HTTP + gRPC adapters (streams, descriptors, OAuth2) → one Response shape
 internal/runner          New(client) → Runner: pre-checks, worker pool, retries, send/verify loop
 internal/report          New → Reporter: masking, terminal + JSON sinks
 ```
@@ -349,12 +415,12 @@ internal/report          New → Reporter: masking, terminal + JSON sinks
 - [x] Type and pattern matchers in `body` (`{{ uuid }}`, `{{ datetime }}`, `{{ regex: ... }}`)
 - [x] Pagination mode that follows every page and checks total count, no duplicates and stable order
 
-### v3: gRPC depth and configuration
-- [ ] gRPC streaming (server, client and bidirectional), asserting message sequences
-- [ ] gRPC server reflection (no `.proto` files needed)
-- [ ] Descriptor set (`.pb`) input
-- [ ] Named environments (`--env staging`) and static default headers per environment
-- [ ] OAuth2 client-credentials token fetching
+### v3: gRPC depth and configuration: done
+- [x] gRPC streaming (server, client and bidirectional), asserting message sequences
+- [x] gRPC server reflection (no `.proto` files needed)
+- [x] Descriptor set (`.pb`) input
+- [x] Named environments (`--env staging`) and static default headers per environment
+- [x] OAuth2 client-credentials token fetching
 
 ### v4: more protocols (each is a new executor behind the normalised result shape)
 - [ ] **GraphQL**: `graphql:` block with query, variables and operation name, plus helpers for the `errors` array

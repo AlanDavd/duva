@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+// The gRPC face of the users service. Both servers serve it, and duva reads
+// it (grpc.proto_files in duva.yaml) to encode requests and decode responses.
+package users.v1;
+
+message User {
+  int32 id = 1;
+  string name = 2;
+  string email = 3;
+  string role = 4;
+  bool active = 5;
+  string created_at = 6;
+}
+
+message GetUserRequest {
+  int32 id = 1;
+}
+
+message ListUsersRequest {
+  int32 page_size = 1;   // 0 = 10; otherwise 1..50
+  string page_token = 2; // "" = first page
+}
+
+message ListUsersResponse {
+  repeated User users = 1;
+  string next_page_token = 2; // "" on the last page
+  int32 total = 3;
+}
+
+message StreamUsersRequest {
+  string role = 1; // "" = every user
+}
+
+service UserService {
+  rpc GetUser(GetUserRequest) returns (User);
+  rpc ListUsers(ListUsersRequest) returns (ListUsersResponse);
+  rpc StreamUsers(StreamUsersRequest) returns (stream User); // one message per user
+}

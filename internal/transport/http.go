@@ -25,13 +25,15 @@ const maxBody = 32 << 20
 type httpProto struct {
 	baseURL string
 	client  *http.Client
+	headers map[string]string
+	auth    *tokenSource
 }
 
-func newHTTP(cfg *config.Config) (protocol, error) {
+func newHTTP(cfg *config.Config, auth *tokenSource) (protocol, error) {
 	if cfg.HTTP.BaseURL == "" {
 		return nil, errors.New("http tests found but http.base_url is not set in config")
 	}
-	return &httpProto{baseURL: cfg.HTTP.BaseURL, client: &http.Client{
+	return &httpProto{baseURL: cfg.HTTP.BaseURL, headers: cfg.HTTP.Headers, auth: auth, client: &http.Client{
 		Timeout: cfg.HTTP.Timeout,
 		// Redirects are part of the contract: assert the 3xx, don't follow it.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -49,7 +51,7 @@ func (p *httpProto) check(req Request) error {
 
 func (p *httpProto) call(req Request) Call {
 	r := *req.HTTP
-	r.Query, r.Headers, r.Body = cloneMap(r.Query), cloneMap(r.Headers), cloneJSON(r.Body)
+	r.Query, r.Headers, r.Body = cloneMap(r.Query), withDefaults(r.Headers, p.headers), cloneJSON(r.Body)
 	return &httpCall{p: p, req: r, cursorTo: req.CursorTo}
 }
 
@@ -131,6 +133,13 @@ func (c *httpCall) Send(ctx context.Context) (*Response, error) {
 			req.Host = v
 		}
 		req.Header.Set(k, v)
+	}
+	if c.p.auth != nil && !hasKey(c.req.Headers, "Authorization") {
+		v, err := c.p.auth.authorization(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", v)
 	}
 
 	start := time.Now()

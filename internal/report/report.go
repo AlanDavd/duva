@@ -8,6 +8,7 @@ package report
 
 import (
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,13 +27,14 @@ type Summary struct {
 }
 
 type Options struct {
+	Secrets  []string  // masked in every file, on top of each file's own (config ${ENV} values)
 	Terminal io.Writer // human output
 	Color    bool      // ANSI colours on Terminal
 	JSONPath string    // also write a JSON report here; "-" = stdout; "" = none
 }
 
 func New(o Options) Reporter {
-	r := &reporter{sinks: []sink{&terminal{w: o.Terminal, color: o.Color}}}
+	r := &reporter{secrets: o.Secrets, sinks: []sink{&terminal{w: o.Terminal, color: o.Color}}}
 	if o.JSONPath != "" {
 		r.sinks = append(r.sinks, &jsonReport{path: o.JSONPath})
 	}
@@ -47,11 +49,13 @@ type sink interface {
 }
 
 type reporter struct {
+	secrets []string
 	sinks   []sink
 	summary Summary
 }
 
 func (r *reporter) File(f runner.FileResult) {
+	f.Secrets = append(slices.Clip(f.Secrets), r.secrets...)
 	f = mask(f)
 	for _, t := range f.Tests {
 		r.summary.Tests++
