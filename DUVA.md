@@ -457,35 +457,6 @@ internal/report          New → Reporter: masking, terminal + JSON sinks
 
 ## 10. Roadmap
 
-### v1 (MVP): done
-- [x] `duva init`, `duva run`
-- [x] HTTP requests: method, path, query, headers, JSON or raw body
-- [x] gRPC unary calls through `.proto` files
-- [x] Assertions: status or gRPC code and message, headers or metadata, body (subset or strict), JSON Schema, ignore paths
-- [x] Per-page pagination assertions
-- [x] `${ENV}` substitution, with missing variables as hard errors
-- [x] Tags and file globs, files in parallel, tests serial within a file
-- [x] Terminal reporter with field-level diff; exit codes 0, 1 and 2
-
-### v2: assertions and CI: done
-- [x] **Latency budget**: `expect.max_latency: 300ms` to catch performance regressions in the new implementation
-- [x] JSON report (`--report json:out.json`)
-- [x] Retries (`retries: 2`) for flaky environments
-- [x] Type and pattern matchers in `body` (`{{ uuid }}`, `{{ datetime }}`, `{{ regex: ... }}`)
-- [x] Pagination mode that follows every page and checks total count, no duplicates and stable order
-
-### v3: gRPC depth and configuration: done
-- [x] gRPC streaming (server, client and bidirectional), asserting message sequences
-- [x] gRPC server reflection (no `.proto` files needed)
-- [x] Descriptor set (`.pb`) input
-- [x] Named environments (`--env staging`) and static default headers per environment
-- [x] OAuth2 client-credentials token fetching
-
-### v4: more protocols (each is a new executor behind the normalised result shape)
-- [x] **GraphQL**: `graphql:` block with query, variables and operation name, plus helpers for the `errors` array
-- [x] **WebSockets**: connect, send messages, assert the received sequence and timeouts
-- [ ] **Message queues** (Kafka, RabbitMQ, SQS): publish an input message, then assert the output event on a topic or queue
-
 ### Later / ideas
 - [ ] Capture and reuse values between tests (create → get → delete)
 - [ ] Recording proxy: capture real legacy traffic into draft contract files
