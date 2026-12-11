@@ -9,8 +9,8 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
-	"duva/internal/match"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/match"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 // expectation is a compiled `expect` block: either one set of assertions,

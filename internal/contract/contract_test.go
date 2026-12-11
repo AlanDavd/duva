@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"duva/internal/match"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/match"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 func load(t *testing.T, body string, d Defaults) (*File, error) {

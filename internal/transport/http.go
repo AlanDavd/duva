@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"duva/internal/config"
-	"duva/internal/match"
+	"github.com/AlanDavd/duva/internal/config"
+	"github.com/AlanDavd/duva/internal/match"
 )
 
 // maxBody caps how much of a response is read.

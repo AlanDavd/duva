@@ -13,7 +13,7 @@ import (
 	"errors"
 	"slices"
 
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 // Defaults come from duva.yaml and apply unless a file or test overrides them.

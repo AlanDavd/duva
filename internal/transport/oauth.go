@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"duva/internal/config"
+	"github.com/AlanDavd/duva/internal/config"
 )
 
 // tokenSource fetches an OAuth2 client-credentials token once and reuses it

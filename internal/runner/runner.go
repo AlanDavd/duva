@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"duva/internal/contract"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/contract"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 type TestResult struct {

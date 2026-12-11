@@ -5,7 +5,7 @@ import (
 	"os"
 	"time"
 
-	"duva/internal/runner"
+	"github.com/AlanDavd/duva/internal/runner"
 )
 
 // jsonReport collects results and writes one document when the run finishes.

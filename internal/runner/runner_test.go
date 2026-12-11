@@ -30,9 +30,9 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	"duva/internal/config"
-	"duva/internal/contract"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/config"
+	"github.com/AlanDavd/duva/internal/contract"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 // End-to-end: real HTTP + gRPC servers, contracts loaded from YAML, and each

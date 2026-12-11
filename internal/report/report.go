@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"duva/internal/runner"
+	"github.com/AlanDavd/duva/internal/runner"
 )
 
 type Reporter interface {

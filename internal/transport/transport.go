@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"duva/internal/config"
+	"github.com/AlanDavd/duva/internal/config"
 )
 
 // Request is everything needed to send one contract request. Exactly one of

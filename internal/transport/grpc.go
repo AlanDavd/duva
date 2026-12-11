@@ -24,7 +24,7 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
 
-	"duva/internal/config"
+	"github.com/AlanDavd/duva/internal/config"
 )
 
 // maxStreamMessages bounds how much of a server stream is kept in memory.

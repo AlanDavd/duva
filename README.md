@@ -1,30 +1,75 @@
-# Duva
+<h1 align="center">Duva</h1>
 
-**Contract tests for HTTP and gRPC services, run from the CLI.**
+<p align="center"><strong>Contract tests for service migrations: HTTP, gRPC, GraphQL and WebSockets, from one YAML suite.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/AlanDavd/duva/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/AlanDavd/duva/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/AlanDavd/duva/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/AlanDavd/duva?sort=semver"></a>
+  <a href="https://pkg.go.dev/github.com/AlanDavd/duva"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/AlanDavd/duva.svg"></a>
+  <a href="https://goreportcard.com/report/github.com/AlanDavd/duva"><img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/AlanDavd/duva"></a>
+  <img alt="Go version" src="https://img.shields.io/github/go-mod/go-version/AlanDavd/duva">
+  <a href="https://github.com/AlanDavd/duva/pkgs/container/duva"><img alt="Docker image" src="https://img.shields.io/badge/ghcr.io-duva-2496ED?logo=docker&logoColor=white"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/AlanDavd/duva"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#writing-contracts">Writing contracts</a> ·
+  <a href="#testing-a-migration">Migrations</a> ·
+  <a href="example/">Example</a> ·
+  <a href="ARCHITECTURE.md">Architecture</a>
+</p>
+
+---
 
 Rewriting or upgrading a service (Python → Go, monolith → microservices, framework
 upgrade) must not change what clients see. Duva checks that from the outside: you write the
 requests and expected responses as YAML files, then run the same suite against the old
 implementation and the new one. Any failure means the contract changed.
 
-- Single binary, no UI, no daemon. It exits `0` or `1`, so it drops into any CI.
-- HTTP, GraphQL, WebSockets and gRPC (including server, client and bidi streams). gRPC uses your `.proto` files,
-  descriptor sets or server reflection, with no code generation.
-- Assert status codes, headers, gRPC metadata, response bodies (subset or strict), JSON Schema,
+## Features
+
+- **Single binary**, no UI, no daemon. Exit codes `0` / `1` / `2`, so it drops into any CI.
+- **Four protocols:** HTTP, GraphQL, WebSockets and gRPC (unary, server, client and bidi streams).
+  gRPC uses your `.proto` files, descriptor sets or server reflection, with no code generation.
+- **Rich assertions:** status codes, headers, gRPC metadata, bodies (subset or strict), JSON Schema,
   type/pattern matchers, latency budgets and pagination, including checks across all pages.
-- Retries for flaky environments and a JSON report for CI tooling.
-- Secrets come from environment variables and are masked in the output. Named environments,
-  default headers and OAuth2 client credentials are built in.
+- **CI-friendly:** retries for flaky environments, tags to pick suites, and a JSON report.
+- **Safe with secrets:** values come from environment variables and are masked in all output.
+  Named environments, default headers and OAuth2 client credentials are built in.
 
 ## Install
 
-Requires Go 1.26+.
+**Prebuilt binary** (Linux, macOS, Windows; amd64 and arm64) from the
+[latest release](https://github.com/AlanDavd/duva/releases/latest):
 
 ```sh
-git clone <this repo> && cd duva
-go build -o duva ./cmd/duva
-mv duva /usr/local/bin/   # or anywhere on your PATH
+# OS: darwin or linux (windows: .zip); arch: amd64 or arm64
+curl -sSL https://github.com/AlanDavd/duva/releases/latest/download/duva_darwin_arm64.tar.gz | tar xz duva
+sudo mv duva /usr/local/bin/
 ```
+
+**Go** (1.26+):
+
+```sh
+go install github.com/AlanDavd/duva/cmd/duva@latest
+```
+
+**Docker:**
+
+```sh
+docker run --rm -v "$PWD:/work" -e API_URL=http://host.docker.internal:8080 ghcr.io/alandavd/duva run
+```
+
+**From source:**
+
+```sh
+git clone https://github.com/AlanDavd/duva && cd duva
+go build -o duva ./cmd/duva
+```
+
+Check it with `duva version`.
 
 ## Quick start
 
@@ -45,6 +90,7 @@ contracts/example.yaml
 ```
 duva init                      scaffold duva.yaml and contracts/example.yaml
 duva run [flags] [paths...]    run contracts (default: ./contracts)
+duva version                   print the version
 
   --config path        config file (default duva.yaml)
   --env name           apply environments.<name> from the config (default $DUVA_ENV)
@@ -377,7 +423,8 @@ change is intentional and your consumers have agreed to it.
 ### CI (GitHub Actions)
 
 ```yaml
-- run: ./duva run --tags smoke --report json:duva-report.json
+- run: go install github.com/AlanDavd/duva/cmd/duva@latest
+- run: duva run --tags smoke --report json:duva-report.json
   env:
     API_URL: ${{ secrets.STAGING_URL }}
     API_TOKEN: ${{ secrets.STAGING_TOKEN }}
@@ -398,4 +445,20 @@ catch it.
 
 ```sh
 go test -race ./...
+go build -o duva ./cmd/duva
 ```
+
+### Releasing
+
+Push a semver tag and the [release workflow](.github/workflows/release.yml) does the rest:
+
+```sh
+git tag v0.4.0 && git push origin v0.4.0
+```
+
+It runs the tests, publishes binaries and checksums to GitHub Releases with
+[GoReleaser](.goreleaser.yaml), and pushes a multi-arch image to `ghcr.io/alandavd/duva`.
+
+## License
+
+[MIT](LICENSE)

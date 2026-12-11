@@ -7,7 +7,7 @@ import (
 	"time"
 	"unicode"
 
-	"duva/internal/runner"
+	"github.com/AlanDavd/duva/internal/runner"
 )
 
 type terminal struct {

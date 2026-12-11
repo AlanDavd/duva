@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"duva/internal/config"
+	"github.com/AlanDavd/duva/internal/config"
 )
 
 // OAuth2 and default headers, through Client: one token fetch shared by

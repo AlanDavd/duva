@@ -15,7 +15,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"duva/internal/config"
+	"github.com/AlanDavd/duva/internal/config"
 )
 
 const (

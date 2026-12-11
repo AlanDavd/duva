@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"duva/internal/runner"
+	"github.com/AlanDavd/duva/internal/runner"
 )
 
 // Through the public interface: secrets are masked in every format, the input

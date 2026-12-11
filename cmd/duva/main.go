@@ -11,15 +11,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
 
-	"duva/internal/config"
-	"duva/internal/contract"
-	"duva/internal/report"
-	"duva/internal/runner"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/config"
+	"github.com/AlanDavd/duva/internal/contract"
+	"github.com/AlanDavd/duva/internal/report"
+	"github.com/AlanDavd/duva/internal/runner"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 const (
@@ -33,6 +34,7 @@ const usage = `duva: contract tests for HTTP and gRPC services
 Usage:
   duva init                      scaffold duva.yaml and contracts/example.yaml
   duva run [flags] [paths...]    run contracts (default: ./contracts)
+  duva version                   print the version
 
 Run flags:
   --config path        config file (default duva.yaml)
@@ -55,6 +57,9 @@ func main() {
 		err = initProject()
 	case "run":
 		code, err = run(os.Args[2:])
+	case "version", "--version", "-v":
+		fmt.Println("duva", buildVersion())
+		return
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return
@@ -68,6 +73,20 @@ func main() {
 		}
 	}
 	os.Exit(code)
+}
+
+// version is set by release builds: -ldflags "-X main.version=v1.2.3".
+var version = ""
+
+// buildVersion falls back to the module version, which `go install ...@v1.2.3` records.
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "dev"
 }
 
 func run(args []string) (int, error) {

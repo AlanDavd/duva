@@ -1,4 +1,4 @@
-module duva
+module github.com/AlanDavd/duva
 
 go 1.26.0
 

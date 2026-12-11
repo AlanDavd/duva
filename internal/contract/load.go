@@ -13,9 +13,9 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
 
-	"duva/internal/config"
-	"duva/internal/match"
-	"duva/internal/transport"
+	"github.com/AlanDavd/duva/internal/config"
+	"github.com/AlanDavd/duva/internal/match"
+	"github.com/AlanDavd/duva/internal/transport"
 )
 
 // The YAML schema. Bodies are yaml.Node so "absent" and "null" differ.
